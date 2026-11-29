@@ -193,7 +193,7 @@ describe('挂件覆盖值按模板/模式/实例区分', () => {
   it('character 槽按角色覆盖默认摆位：命中的角色用覆盖值，其他角色保持模板默认（大肥鱼等不受影响）', () => {
     const t = gameTemplate();
     t.layouts = {
-      game: [{ type: 'character', x: 1690, y: 530, scale: 0.36, characters: { demo-character: { x: 1568, y: 615, scale: 0.3 } } }, { type: 'game', x: 480, y: 96, w: 1400, h: 788 }],
+      game: [{ type: 'character', x: 1690, y: 530, scale: 0.36, characters: { 'demo-character': { x: 1568, y: 615, scale: 0.3 } } }, { type: 'game', x: 480, y: 96, w: 1400, h: 788 }],
     };
     // 全身骨骼包命中：用覆盖位
     const chief = arrange(t, 'game', 'demo-character').find((s) => s.type === 'character')!;
@@ -210,7 +210,7 @@ describe('挂件覆盖值按模板/模式/实例区分', () => {
     const chatChief = arrange(t, 'chat', 'demo-character').find((s) => s.type === 'character')!;
     expect(chatChief).toMatchObject({ x: 700, y: 40, w: 520 });
     // 覆盖表里没有的键不影响：逐项合并（只写 scale 时 x/y 保留条目值）
-    t.layouts = { game: [{ type: 'character', x: 1690, y: 530, scale: 0.36, characters: { demo-character: { scale: 0.3 } } }] };
+    t.layouts = { game: [{ type: 'character', x: 1690, y: 530, scale: 0.36, characters: { 'demo-character': { scale: 0.3 } } }] };
     const partial = arrange(t, 'game', 'demo-character').find((s) => s.type === 'character')!;
     expect(partial).toMatchObject({ x: 1690, y: 530, scale: 0.3 });
   });
