@@ -1,0 +1,57 @@
+name: Alpha 反馈
+description: dsh-livestream Alpha 试用反馈（缺陷、期望或疑问）
+labels: ['alpha-feedback']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。填写前请先看 [FEEDBACK.md](../blob/release/alpha-public/release/pipeline/FEEDBACK.md)。
+        请勿在 Issue 中粘贴令牌、URL 里的 token 或个人敏感信息。
+  - type: input
+    id: release-id
+    attributes:
+      label: releaseId
+      description: release.json 里的 releaseId（安装回执或发布说明可见）
+      placeholder: alpha-20261129-xxxxxxx
+    validations:
+      required: true
+  - type: input
+    id: identity-prefix
+    attributes:
+      label: 安装身份前 8 位
+      description: 安装回执 identity 的前 8 位
+      placeholder: '26341334'
+    validations:
+      required: true
+  - type: dropdown
+    id: impact
+    attributes:
+      label: 影响
+      options:
+        - 挡使用
+        - 可绕过
+        - 仅观感
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现象
+      description: 做了什么、看到什么；与预期差在哪
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 步骤列表；如偶发，注明频率
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: macOS 版本、独立试用根或其他安装形态
+      placeholder: macOS 15.x arm64 / Node 22 / 独立冷试根
+    validations:
+      required: true

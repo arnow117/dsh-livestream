@@ -2,5 +2,9 @@ packages:
   - packages/*
 allowBuilds:
   esbuild: true
+  # 信息性/开发期脚本，显式拒绝（发布的包自带构建产物，无需本地脚本）；
+  # 不显式 deny 时 pnpm 12 会以 ERR_PNPM_IGNORED_BUILDS 失败。
+  '@google/genai': false
+  protobufjs: false
 onlyBuiltDependencies:
   - esbuild
