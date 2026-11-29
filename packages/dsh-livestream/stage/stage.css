@@ -90,6 +90,9 @@ html, body {
     height .8s cubic-bezier(.22, .9, .25, 1), transform .8s cubic-bezier(.22, .9, .25, 1), opacity .5s ease;
 }
 .ls-slot.ls-hidden { opacity: 0; pointer-events: none; }
+/* 角色三布局都在媒体（视频/游戏）之上、字幕/告警/点单之下：全身材不再被默认模板的
+   终端（z 降为 2）和游戏画面挡住；字幕（5）以上层级不受影响 */
+.ls-slot-character { z-index: 3; }
 .ls-slot-scene { z-index: 100; }
 .ls-slot-effects { z-index: 40; pointer-events: none; }
 .ls-loading { position: fixed; inset: 0; display: grid; place-items: center; font: 16px system-ui; color: #7b87a8; }
@@ -166,6 +169,19 @@ html, body {
 .ls-image { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: contain; transform-origin: 50% 100%; }
 .ls-image.ls-talking { animation: ls-bounce 0.36s ease-in-out infinite alternate; }
 @keyframes ls-bounce { from { transform: translateY(0) scale(1, 1); } to { transform: translateY(-10px) scale(1.01, 0.99); } }
+
+/* 分层骨骼动画（character.json 的 puppet）：层各是一张图，关节处旋转。
+   框外裁掉（painted 延伸在框下，静止时不露出来，抬手时才转进框里） */
+.ls-puppet { position: absolute; inset: 0; z-index: 1; overflow: hidden; }
+.ls-puppet-layer {
+  --rot: 0deg; --tx: 0px; --ty: 0px; --sx: 1;
+  position: absolute;
+  transform: translate(var(--tx), var(--ty)) rotate(var(--rot)) scaleX(var(--sx));
+  transform-origin: 50% 50%;
+  pointer-events: none;
+  user-select: none;
+  will-change: transform;
+}
 
 /* 身后一团柔光：说话时亮一点、跟着表情变色 */
 .ls-aura {
@@ -719,6 +735,14 @@ html, body {
 .ls-scene-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; animation: ls-kenburns 30s ease-in-out infinite alternate; }
 @keyframes ls-kenburns { to { transform: scale(1.06) translate(-1%, -1%); } }
 
+/* 活值勤层：干净背景 + 骨骼角色同层做同一个 kenburns 缓推，脚下接触阴影不脱节；
+ * 静止合成图路径（封面/静态图回退）保持原 .ls-scene-bg 不变。 */
+.ls-wait-live { position: absolute; inset: 0; overflow: hidden; animation: ls-kenburns 30s ease-in-out infinite alternate; }
+.ls-wait-live .ls-wait-live-bg { animation: none; }
+.ls-wait-puppet { position: absolute; pointer-events: none; }
+.ls-wait-puppet .ls-aura, .ls-wait-puppet .ls-pedestal { display: none; }
+.ls-wait-puppet .ls-character { position: absolute; inset: 0; width: 100%; }
+
 /* 开播前：左边一张卡片，Q 版的她趴在上面睡觉 */
 .ls-wait-card {
   position: absolute; left: 120px; top: 50%; width: 640px; transform: translateY(-46%); padding: 120px 56px 48px; box-sizing: border-box;
@@ -790,7 +814,8 @@ html, body {
 
 /* ── 放视频 ── */
 .ls-slot-video { z-index: 2; }
-.ls-mode-video .ls-slot-character { z-index: 3; }
+/* 游戏画面（iframe 或 OBS 窗口洞）在角色之下：她按摆位站在游戏画面右下角前景 */
+.ls-slot-game { z-index: 2; }
 /* 玩游戏时她本人就站在游戏画面右下角，终端上那个敲电脑的小人就不要了（两个挤在一起） */
 .ls-mode-game .ls-term-art { display: none; }
 .ls-video {
@@ -913,3 +938,135 @@ html, body {
   box-shadow: inset 0 0 120px 30px color-mix(in srgb, var(--c) 70%, transparent), inset 0 0 0 8px color-mix(in srgb, var(--c) 55%, transparent);
   animation: ls-glow-pulse var(--ls-fx-ms) ease-in-out both; }
 @keyframes ls-glow-pulse { 0% { opacity: 0; } 20% { opacity: 1; } 45% { opacity: 0.55; } 65% { opacity: 1; } 100% { opacity: 0; } }
+
+/* ── 舞台设计（REQ-023 / FEAT-020）：主画布区 + 本机音视频层 ──
+ * 主画布整组挪进主画布区等比缩放；默认 [0,0,1,1] 时完全等同旧布局。
+ * PC 层独立叠放、独立适配；两者都关/都默认时这些容器不改变任何画面。 */
+
+.ls-stage-area { position: absolute; transform-origin: 0 0; overflow: hidden; }
+.ls-main-region { position: absolute; overflow: hidden; }
+
+/* 主人上传的背景：铺满画布、盖住模板底色，挂件照常在上层 */
+.ls-design-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 0; }
+
+/* 主人上传的角色素材：和角色包一样以宽度撑起自身高度，按素材自己的比例显示、不裁切 */
+.ls-character-design { position: relative; width: 100%; }
+.ls-design-media { display: block; width: 100%; height: auto; max-height: 100vh; object-fit: contain; }
+
+/* 「简洁」外观：中性、克制的一套；不请求任何角色包素材 */
+.ls-look-plain.ls-canvas, .ls-stage-area.ls-look-plain {
+  background: linear-gradient(180deg, #eef1f5 0%, #e3e8ee 58%, #d9e0e8 100%);
+}
+.ls-look-plain.ls-canvas { --ls-panel: rgba(255, 255, 255, 0.92); --ls-panel-strong: #ffffff; --ls-sub-bg: rgba(38, 46, 66, 0.94); }
+.ls-look-plain .ls-backdrop .ls-layer, .ls-look-plain .ls-overlay .ls-layer { display: none; }
+.ls-plain-avatar {
+  width: min(52%, 420px); aspect-ratio: 1; margin: 0 auto 8%;
+  display: grid; place-items: center; border-radius: 50%;
+  background: radial-gradient(circle at 38% 32%, #f6f8fb, #d5dde6 72%, #c3ccd7);
+  box-shadow: inset 0 -8px 24px rgba(90, 105, 125, 0.18), 0 18px 44px -22px rgba(60, 76, 100, 0.5);
+}
+.ls-plain-avatar span { font: 600 min(30%, 160px)/1 var(--ls-font); color: #637089; letter-spacing: 2px; user-select: none; }
+.ls-plain-avatar[data-speaking] span { color: var(--ls-accent); }
+
+/* PC 层：画面 contain 不裁切；控件挂在视口层（不随舞台缩放），窄窗口也保持可读可点 */
+.ls-pc-region { position: absolute; overflow: hidden; border-radius: 18px; box-shadow: 0 14px 40px -18px rgba(20, 32, 52, 0.55); background: #10151f; }
+.ls-pc-region-media { position: absolute; inset: 0; }
+.ls-pc-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.ls-pc-controls {
+  position: fixed; right: 14px; bottom: 14px; width: min(260px, calc(100vw - 28px));
+  display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 14px;
+  background: rgba(13, 18, 28, 0.82); color: #e8eef8; font: 13px/1.5 var(--ls-font);
+  backdrop-filter: blur(8px); pointer-events: auto; z-index: 220;
+  box-shadow: 0 12px 32px -14px rgba(0, 0, 0, 0.6);
+}
+.ls-pc-controls .ls-pc-device button, .ls-pc-controls .ls-pc-stop { min-height: 30px; }
+.ls-pc-controls select { min-height: 30px; }
+.ls-pc-title { font-weight: 700; font-size: 12px; letter-spacing: 2px; color: #9fb2cd; }
+.ls-pc-device { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ls-pc-device b { font-size: 12px; font-weight: 600; min-width: 3.5em; }
+.ls-pc-device[data-state="on"] b::after { content: ' · 开'; color: #5fe0a8; }
+.ls-pc-device[data-state="error"] b::after { content: ' · 出错'; color: #ff8a97; }
+.ls-pc-device button {
+  padding: 4px 12px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.1); color: inherit; font: inherit; font-size: 12px; cursor: pointer;
+}
+.ls-pc-device button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.2); }
+.ls-pc-device button:disabled { opacity: 0.45; cursor: default; }
+.ls-pc-device span { font-size: 12px; color: #b9c6da; }
+.ls-pc-device [role="alert"] { color: #ffb4b4; }
+.ls-pc-device select { max-width: 150px; padding: 3px 6px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.24); background: rgba(13, 18, 28, 0.9); color: inherit; font-size: 12px; }
+.ls-pc-mic .ls-pc-monitor { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.ls-pc-mic .ls-pc-hint { color: #8d9cb5; }
+.ls-pc-stop { align-self: flex-start; }
+.ls-pc-privacy { margin: 0; font-size: 11px; color: #8d9cb5; }
+
+/* 简洁外观的等待卡片：纯色底、清晰字级，不依赖任何插画 */
+.ls-look-plain .ls-wait-card { background: rgba(255, 255, 255, 0.9); border-color: rgba(120, 134, 156, 0.35); }
+
+/* 素材加载失败：小字提示 + 已回退（FR-02 显示错误） */
+.ls-media-error {
+  position: absolute; left: 50%; top: 14px; transform: translateX(-50%); z-index: 60;
+  padding: 4px 12px; border-radius: 999px; font-size: 12px;
+  background: rgba(13, 18, 28, 0.78); color: #ffb4b4; pointer-events: none;
+}
+.ls-slot-background .ls-media-error, .ls-canvas > .ls-media-error { top: 14px; }
+
+/* 仅编辑器预览使用；正式舞台不挂这些交互。
+   编辑目标分两个显式模式（面板上的「编辑目标」切换）：
+   · widgets（布置控件，默认）：挂件、等待卡、PC 层照常拖动缩放；主画布不挂任何指针交互、
+     不渲染把手——满幅主画布与控件在画布上合法重叠，也不再抢占任何控件的把手；
+   · main（调整主画布）：控件整体让出指针，预览整幅都用于整组挪动，右下角把手缩放，
+     底下有挂件也能从满幅直接拖。两模式在任意重叠位置都准确区分目标，无需输入数字或先挪开控件。 */
+.ls-design-editable { outline: 3px dashed #1688ff; cursor: move; touch-action: none; transition: none; }
+.ls-design-handle { position: absolute; right: 0; bottom: 0; width: 100px; height: 100px; z-index: 200; cursor: nwse-resize; touch-action: none; background: linear-gradient(135deg, transparent 50%, #1688ff 51%); border-radius: 0 0 8px 0; }
+/* 主画布缩放把手：只在「调整主画布」模式渲染（此时控件不接指针，右下角不会和控件把手相争）。
+   默认铺满时鼠标/触摸从这里起步缩小。屏幕尺寸恒定（按舞台缩放反向补偿），深底白纹蓝边在任何素材上都可见。 */
+.ls-design-handle-main {
+  right: 0; bottom: 0; width: 36px; height: 36px; z-index: 205;
+  transform: scale(var(--ls-design-unscale, 1)); transform-origin: 100% 100%;
+  border: 2px solid #1688ff; border-radius: 8px;
+  background:
+    repeating-linear-gradient(135deg, transparent 0 3px, rgba(255, 255, 255, 0.9) 3px 5px, transparent 5px 8px),
+    rgba(13, 18, 28, 0.72);
+}
+/* 「调整主画布」模式：控件让出指针，满幅按下都落在主画布区（挂件、等待卡、PC 层、通知） */
+.ls-design-editing[data-edit-target="main"] .ls-slot,
+.ls-design-editing[data-edit-target="main"] .ls-pc-region,
+.ls-design-editing[data-edit-target="main"] .ls-notice { pointer-events: none; }
+/* 无事件挂件（提醒、回应、告示、通知）在编辑器里的稳定可编辑占位：有可抓取的尺寸，正式舞台不出现 */
+.ls-design-placeholder {
+  min-height: 60px; min-width: 200px; box-sizing: border-box;
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  margin: 10px; padding: 10px 22px; border-radius: 14px;
+  font-size: 24px; font-weight: 600; color: #b9c6da; letter-spacing: 2px;
+  background: rgba(13, 18, 28, 0.55); border: 2px dashed rgba(120, 150, 190, 0.55);
+}
+
+.ls-design-editing .ls-slot-scene { pointer-events: none; }
+.ls-design-editing[data-edit-target="widgets"] .ls-wait-card { pointer-events: auto; }
+
+/* ── 本地试播（REQ-023 / FEAT-020-T002）：角标、素材内标签与错误提示 ── */
+.ls-trial-badge {
+  position: fixed; z-index: 300; left: 16px; top: 16px;
+  padding: 6px 16px; border-radius: 999px;
+  font-size: 15px; font-weight: 700; letter-spacing: 2px; color: #ffd76e;
+  background: rgba(13, 18, 28, 0.72); border: 1px solid rgba(255, 215, 110, 0.6);
+  pointer-events: none;
+}
+.ls-trial .ls-trial-tag {
+  position: absolute; right: 10px; top: 10px;
+  padding: 3px 12px; border-radius: 999px;
+  font-size: 16px; font-weight: 600; letter-spacing: 1px; color: #ffd76e;
+  background: rgba(13, 18, 28, 0.66); border: 1px solid rgba(255, 215, 110, 0.5);
+}
+.ls-trial .ls-trial-note {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  padding: 24px; font-size: 22px; line-height: 1.5; color: #ffb4ab;
+  background: rgba(13, 18, 28, 0.82);
+}
+/* 试播遮蔽：互动挂件保留挂载（计时器不卸载）但视觉遮蔽（P1-8）。
+   包装沿用 .ls-slot 的 absolute 定位（相对定位会破坏槽位布局）；absolute 即定位上下文，
+   盖板的 inset:0 以包装为基准。inert/aria-hidden 由渲染层写入。 */
+.ls-trial-masked > *:not(.ls-trial-mask-cover) { visibility: hidden; }
+.ls-trial-masked .ls-trial-mask-cover { position: absolute; inset: 0; z-index: 1; }

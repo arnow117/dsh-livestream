@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "dsh-livestream-workbench",
+  "contract": "workbench-1",
+  "components": [
+    {
+      "id": "collector",
+      "name": "DyHub",
+      "version": "0.3.1",
+      "commit": "3a79c57d85c59289db3b77211b3ec01fae47d42c",
+      "license": "MIT",
+      "notice": "vendor/collector/LICENSE",
+      "bundle": "vendor/collector",
+      "treeSha256": "7680b3796fb0f4be5ee6e86ef639f315404f6800f1c45b88b28c0c9d3a247511"
+    },
+    {
+      "id": "voice-cli",
+      "name": "yovoice",
+      "version": "0.3.1",
+      "license": "见 vendor/yovoice/LICENSE 与 vendor/yovoice/THIRD_PARTY_NOTICES.md",
+      "notice": "vendor/yovoice/THIRD_PARTY_NOTICES.md",
+      "bundle": "vendor/yovoice",
+      "ffmpegSource": {
+        "fileName": "yovoice-v0.3.1-ffmpeg-source.tar.gz",
+        "sha256": "cad4c1dcd43a282c48140997011b0d83896f5b15941e87776573573de14a175c",
+        "size": 11717498,
+        "url": "https://github.com/leemysw/yovoice/releases/download/v0.3.1/yovoice-v0.3.1-ffmpeg-source.tar.gz"
+      },
+      "treeSha256": "1ac069b8501a916bf5fb92be065134c2fd036c31b151fa338ff8d2f9eb894e46"
+    },
+    {
+      "id": "voice-engine",
+      "name": "audio.cpp",
+      "version": "0.9.1",
+      "license": "Apache-2.0",
+      "sha256": "960436787b84bf137a70ea1713ac460207ef2ac7b2617380fb7a1f4650d1100d",
+      "size": 30519606,
+      "url": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-bin-macos-arm64-metal.tar.gz",
+      "archive": "engine/audio-v0.9.1-bin-macos-arm64-metal.tar.gz"
+    },
+    {
+      "id": "browser",
+      "name": "Google Chrome",
+      "version": "157.0.8103.79",
+      "license": "随官方分发包提供",
+      "sha256": "eed1522d8c9ad5e86b51e76df01af451c7c2480cdb0d00a98794e546f9248a46",
+      "size": 283005004,
+      "url": "https://dl.google.com/release2/chrome/adnzqttux77ny5bapr5n3fiap5cq_157.0.8103.79/GoogleChrome-157.0.8103.79.dmg",
+      "executable": "Google Chrome.app/Contents/MacOS/Google Chrome"
+    },
+    {
+      "id": "voice-model",
+      "name": "VoxCPM2 q8",
+      "version": "voxcpm2-q8",
+      "license": "VoxCPM2 使用 Apache-2.0；模型权重按其来源条款使用",
+      "sha256": "c8e01ab4416011e12a28f24ede298a1aa5ce64b43f8e8aaad53b1e2fe7c96432",
+      "size": 2955000480,
+      "url": "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/6d5436fc85f7a20c2e9f4e472b7f3a532f686444/VoxCPM2-GGUF/voxcpm2-q8_0.gguf",
+      "fileName": "voxcpm2-q8_0.gguf"
+    }
+  ]
+}

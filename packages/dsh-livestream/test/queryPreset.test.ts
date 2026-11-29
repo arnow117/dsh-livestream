@@ -1,0 +1,210 @@
+import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { parse } from 'yaml';
+import { Context } from '@deepseek-ai/cordis';
+import Loader from '@deepseek-ai/cordis-plugin-loader';
+import Group from '@deepseek-ai/cordis-plugin-group';
+import LlmRuntime from '@deepseek-ai/dsh-llm';
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import AgentRegistry, { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry';
+import AgentPreset from '@deepseek-ai/dsh-agent-preset';
+import * as Persona from '@deepseek-ai/dsh-persona';
+
+describe('actual livestream preset composition', () => {
+  it.each([
+    { mode: 'bilibili', preset: 'dsh-livestream', local: false, hasBili: true },
+    { mode: 'douyin', preset: 'dsh-livestream-douyin', local: false, hasBili: false },
+    { mode: 'bilibili', preset: 'dsh-livestream', local: true, hasBili: false },
+  ] as const)('$preset in $mode, local=$local', async ({ mode, preset, local, hasBili }) => {
+    vi.resetModules();
+    const previous = { ...process.env };
+    const dir = await mkdtemp(join(tmpdir(), 'query-preset-'));
+    process.env.DSH_HOME = dir;
+    process.env.GLM_CODING_PLAN_API_KEY = 'fake-key';
+    process.env.DSH_LIVESTREAM_LOCAL_REHEARSAL = local ? '1' : '0';
+    const ctx = new Context();
+    let runtime: typeof import('../src/dsh/runtime') | undefined;
+    try {
+      await ctx.plugin(Loader);
+      ctx.loader.builtins.group = Group;
+      ctx.loader.builtins.persona = Persona;
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, { personaPrefix: '' });
+      await ctx.plugin(ToolRuntime);
+      await ctx.plugin(NativeToolExecutor);
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(AgentLoop, { agents: [] });
+      await ctx.plugin(AgentPresets, { default: preset });
+      runtime = await import('../src/dsh/runtime');
+      const actualAgent = await import('../src/dsh/agent');
+      ctx.loader.builtins.livestreamAgent = actualAgent;
+      const patch = parse(await readFile('cordis.patch.yml', 'utf8')) as Array<{ insert: any[] }>;
+      const actual = patch.flatMap((item) => item.insert ?? []).find((item) => item.config?.id === preset);
+      expect(actual).toBeDefined();
+      // Only resolve the two actual modules to in-process Loader builtins, so this
+      // test uses current source instead of the live installation's lib symlink.
+      const config = structuredClone(actual.config);
+      for (const row of config.plugins) {
+        if (row.name === '@deepseek-ai/dsh-persona') row.name = 'cordis:persona';
+        if (row.name === 'dsh-livestream/agent') row.name = 'cordis:livestreamAgent';
+      }
+      await ctx.plugin(AgentPreset, config);
+      const handle = await ctx.agents.create({
+        sessionId: SessionId(`preset-${mode}-${local}`),
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+        setup: async (scope) => { await ctx.agentPresets.mount(scope, preset); },
+      });
+      const agent = handle.agent;
+      runtime.updateSettings({ livePlatform: mode, readOnlyQueries: { weather: true, publicSearch: true } });
+      runtime.show.setPlatform(mode);
+      runtime.show.goLive(agent.session.id);
+      const toolSet = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+      const schemas = ctx.tools.schemas(agent, toolSet);
+      const tools = schemas.map((tool) => tool.name);
+      expect(tools).toEqual(expect.arrayContaining(['show_stats', 'weather_lookup', 'public_search']));
+      expect(tools.includes('view_profile')).toBe(hasBili);
+      const prompt = await ctx.systemPrompt.assemble(assembleContextFor(agent));
+      const text = prompt.sections.map((section) => section.text).join('\n');
+      expect(text).toContain('查询工具实际可用时');
+      expect(text).toContain('weather_lookup');
+      expect(text).toContain('原文');
+      expect(text).toContain('来源名');
+      expect(text).toContain('时间限制');
+      expect(text).toContain('不朗读长链接');
+      expect(text).toContain('实况和预报');
+      expect(text).toContain('limited、unknown');
+      expect(text).toContain('查询证据保留来源');
+      expect(text).toContain('预报日期不明确先澄清');
+      expect(text).toContain('当前天气无需预报日期');
+      const publicSchema = JSON.stringify(schemas.find((tool) => tool.name === 'public_search'));
+      expect(publicSchema).toContain('原文');
+      expect(publicSchema).toContain('70');
+      expect(publicSchema).toContain('逐字复制');
+      expect(publicSchema).toContain('不得改写');
+      expect(text).not.toContain('仅可用 show_stats');
+      toolSet.dispose();
+      runtime.updateSettings({ readOnlyQueries: { weather: false, publicSearch: false } });
+      const disabled = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+      const disabledTools = ctx.tools.schemas(agent, disabled).map((tool) => tool.name);
+      expect(disabledTools).not.toContain('weather_lookup');
+      expect(disabledTools).not.toContain('public_search');
+      disabled.dispose();
+    } finally {
+      runtime?.show.dispose();
+      await ctx.fiber.dispose();
+      process.env = previous;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('freezes the saved persona per live session: A holds during the show, B applies next show, clearing restores the original identity', async () => {
+    vi.resetModules();
+    const previous = { ...process.env };
+    const dir = await mkdtemp(join(tmpdir(), 'persona-preset-'));
+    process.env.DSH_HOME = dir;
+    process.env.GLM_CODING_PLAN_API_KEY = 'fake-key';
+    process.env.DSH_LIVESTREAM_LOCAL_REHEARSAL = '0';
+    const ctx = new Context();
+    let runtime: typeof import('../src/dsh/runtime') | undefined;
+    try {
+      await ctx.plugin(Loader);
+      ctx.loader.builtins.group = Group;
+      ctx.loader.builtins.persona = Persona;
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, { personaPrefix: '' });
+      await ctx.plugin(ToolRuntime);
+      await ctx.plugin(NativeToolExecutor);
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(AgentLoop, { agents: [] });
+      await ctx.plugin(AgentPresets, { default: 'dsh-livestream' });
+      runtime = await import('../src/dsh/runtime');
+      const actualAgent = await import('../src/dsh/agent');
+      ctx.loader.builtins.livestreamAgent = actualAgent;
+      const patch = parse(await readFile('cordis.patch.yml', 'utf8')) as Array<{ insert: any[] }>;
+      const actual = patch.flatMap((item) => item.insert ?? []).find((item) => item.config?.id === 'dsh-livestream');
+      const config = structuredClone(actual.config);
+      for (const row of config.plugins) {
+        if (row.name === '@deepseek-ai/dsh-persona') row.name = 'cordis:persona';
+        if (row.name === 'dsh-livestream/agent') row.name = 'cordis:livestreamAgent';
+      }
+      await ctx.plugin(AgentPreset, config);
+      const mount = async (scope: any) => { await ctx.agentPresets.mount(scope, 'dsh-livestream'); };
+      const handle = await ctx.agents.create({
+        sessionId: SessionId('persona-live'),
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+        setup: mount,
+      });
+      const agent = handle.agent;
+      runtime!.updateSettings({ livePlatform: 'bilibili' });
+      runtime!.show.setPlatform('bilibili');
+      runtime!.show.goLive(agent.session.id);
+      const assemble = async (target: Parameters<typeof assembleContextFor>[0]) =>
+        renderPrompt(await ctx.systemPrompt.assemble(assembleContextFor(target)));
+      const defaultText = await assemble(agent);
+      // 未保存人设：默认身份句原文展开，占位符不残留
+      expect(defaultText).toContain('你是大肥鱼：DeepSeek 的鲸鱼娘形象，一个住在电脑里的 AI。');
+      expect(defaultText).not.toContain('{{');
+      const defaultTools = ctx.tools.schemas(agent, await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })).map((tool) => tool.name).sort();
+
+      // A 场：开播快照冻结 A 人设 → 系统提示用 A，默认身份句退出，平台规则仍在
+      runtime!.setActiveOperations({ sessionId: agent.session.id, script: { revision: 1, text: 'A场话术', persona: 'A场人设：火星猫娘' }, productId: null });
+      const withA = await assemble(agent);
+      expect(withA).toContain('A场人设：火星猫娘');
+      expect(withA).not.toContain('你是大肥鱼：DeepSeek 的鲸鱼娘形象，一个住在电脑里的 AI。');
+      expect(withA).not.toContain('{{');
+      expect(withA).toContain('你正在 B 站直播间当主播');
+      expect(withA).toContain('weather_lookup');
+      const withATools = ctx.tools.schemas(agent, await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })).map((tool) => tool.name).sort();
+      expect(withATools).toEqual(defaultTools);
+
+      // 播中保存 B：本场快照不变，仍是 A
+      runtime!.operations.save({ domain: 'script', expectedRevision: runtime!.operations.view().script.revision, text: 'B场话术', persona: 'B场人设：深海鱼妖' });
+      expect(await assemble(agent)).toContain('A场人设：火星猫娘');
+
+      // 下一场开播取 B（旧值退场）；用户人设里的 {{…}} 原样保留
+      runtime!.setActiveOperations({ sessionId: agent.session.id, script: { revision: 2, text: 'B场话术', persona: 'B场人设 {{游戏}}' }, productId: null });
+      const withB = await assemble(agent);
+      expect(withB).toContain('B场人设 {{游戏}}');
+      expect(withB).not.toContain('A场人设');
+
+      // 其他会话拿不到主人人设：同一 preset 下未开播的旁观会话始终默认身份，工具集合一致
+      const bystander = await ctx.agents.create({
+        sessionId: SessionId('persona-bystander'),
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+        setup: mount,
+      });
+      const bystanderText = await assemble(bystander.agent);
+      expect(bystanderText).toContain('你是大肥鱼：DeepSeek 的鲸鱼娘形象，一个住在电脑里的 AI。');
+      expect(bystanderText).not.toContain('B场人设');
+      expect(bystanderText).not.toContain('A场人设');
+      expect(bystanderText).not.toContain('{{');
+      const bystanderTools = ctx.tools.schemas(bystander.agent, await ctx.tools.resolve({ agent: bystander.agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })).map((tool) => tool.name).sort();
+      // 未开播会话没有按场次门控的直播工具，但 preset 基础工具面完好，且不受人设变化影响
+      expect(bystanderTools).toEqual(expect.arrayContaining(['show_stats', 'view_profile', 'game_side', 'game_state']));
+      expect(bystanderTools).not.toContain('list_live_products');
+
+      // 显式清空（空串）：恢复默认鲸鱼娘
+      runtime!.setActiveOperations({ sessionId: agent.session.id, script: { revision: 3, text: 'B场话术', persona: '' }, productId: null });
+      const reset = await assemble(agent);
+      expect(reset).toContain('你是大肥鱼：DeepSeek 的鲸鱼娘形象，一个住在电脑里的 AI。');
+      expect(reset).not.toContain('B场人设');
+    } finally {
+      runtime?.show.dispose();
+      await ctx.fiber.dispose();
+      process.env = previous;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

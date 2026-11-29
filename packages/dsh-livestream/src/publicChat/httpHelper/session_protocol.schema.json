@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dsh-public-chat-session-protocol-v1",
+  "title": "DSH 公屏 session helper 私有协议（session_http，schema 2）",
+  "description": "描述现有 session 私有帧封装、资格/授权/撤销/发送/恢复载荷，以及 FEAT-016 的两个可缺省严格扩展：grant 提案的 registrationPolicyDigest 与 send 的 contentKind。严格解析以 frame.go / strict_payload.go / grant.go 为准，本 schema 供离线核对与测试一致性断言，不放宽任何键或值约束。",
+  "$defs": {
+    "grantProposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "transportKind", "buildDigest", "instanceId", "senderProcessNonce",
+        "senderConnectionGeneration", "authorizationId", "captureId", "qualificationDigest", "qualificationRevision",
+        "identityEpoch", "accountRecordId", "principalUid", "roomId", "platformRoomId", "helperProcessNonce",
+        "authContextId", "authContextRevision", "materialDigest", "rawSourceSessionId", "rawSourceConnectionGeneration",
+        "rawBrowserContextId", "roomBindingProofDigest", "inputConnectionGeneration", "liveEpoch", "liveEpochStartedAtMs"],
+      "properties": {
+        "version": { "const": "dsh-public-chat-v1" },
+        "transportKind": { "const": "session_http" },
+        "buildDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "instanceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderProcessNonce": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderConnectionGeneration": { "type": "integer", "minimum": 0 },
+        "authorizationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "captureId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "qualificationDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "qualificationRevision": { "type": "integer", "minimum": 0 },
+        "identityEpoch": { "type": "integer", "minimum": 0 },
+        "accountRecordId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "principalUid": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+        "roomId": { "type": "string", "pattern": "^[0-9]{1,64}$" },
+        "platformRoomId": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+        "helperProcessNonce": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authContextId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authContextRevision": { "type": "integer", "minimum": 0 },
+        "materialDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "rawSourceSessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "rawSourceConnectionGeneration": { "type": "integer", "minimum": 0 },
+        "rawBrowserContextId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "roomBindingProofDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "inputConnectionGeneration": { "type": "integer", "minimum": 0 },
+        "liveEpoch": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "liveEpochStartedAtMs": { "type": "integer", "exclusiveMinimum": 0 },
+        "writeLimit": { "const": 1 },
+        "registrationPolicyDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "committedGrant": {
+      "allOf": [{ "$ref": "#/$defs/grantProposal" }],
+      "type": "object",
+      "required": ["grantId", "authorizedAtMs"],
+      "properties": {
+        "grantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedAtMs": { "type": "integer", "exclusiveMinimum": 0 }
+      }
+    },
+    "send": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requestId", "sourceKey", "requestHash", "sourceKind", "grant", "text"],
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "sourceKind": { "enum": ["manual", "auto"] },
+        "grant": { "$ref": "#/$defs/committedGrant" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "contentKind": { "const": "registration_link" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/grantProposal" },
+    { "$ref": "#/$defs/send" }
+  ]
+}

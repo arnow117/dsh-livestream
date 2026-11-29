@@ -8,6 +8,7 @@
  * 不碰 DSH：推消息、TTS、提炼用的模型、记录目录都由插件从外面给（ShowHooks）。
  */
 
+import { assertBiliCurrent } from '../shared/biliOperations';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -15,7 +16,7 @@ import { LiveAttention, type OwnerPace } from '../core/attention/attention';
 import { setHerNames } from '../core/attention/features';
 import type { Topic, TopicBody } from '../core/attention/topics';
 import { LiveHub } from '../core/hub';
-import type { LiveEvent, LiveStatus, LiveUser } from '../core/live';
+import type { LiveConnection, LiveEvent, LivePlatform, LiveStatus, LiveUser } from '../core/live';
 import { distillStream, type DistillLlm } from '../core/memory/distill';
 import { LiveMemory } from '../core/memory/memory';
 import { LiveMemoryStore } from '../core/memory/store';
@@ -24,11 +25,12 @@ import { cleanName, cleanText } from '../core/safety';
 import { speakable } from '../core/speakable';
 import { topicText } from '../core/topicText';
 import { lookupViewer, type ViewerLookup } from '../core/viewerLookup';
-import type { BrainState, GameSource, GameStatus, StageLiveEvent, StageUser } from '../stage/protocol';
+import type { BrainState, GameSource, GameStatus, StageLiveEvent, StageOutputOwner, StageUser } from '../stage/protocol';
 import { gameStatusOf } from './gameStatus';
 import { Player, type PlayRequest } from './player';
 import type { VideoNotes } from './watchAlong';
 import { Stage } from './stage';
+import type { QueryResult } from '../shared/readOnlyQuery';
 
 /** 一个视频不放了：怎么结束的、放了多少秒、这期间她说了什么 */
 export interface VideoEnd {
@@ -37,15 +39,23 @@ export interface VideoEnd {
   said: string[];
 }
 
+export interface OwnedSpeech {
+  owner: StageOutputOwner;
+  signal: AbortSignal;
+  valid(): boolean;
+}
+
 export interface ShowHooks {
   /**
    * 把一件事作为一条消息推进她的会话（唤醒她）；会话不在线返回 false。
    * now：插进她这一轮的下一步（她在玩游戏、一轮没完时）；不然排到下一轮
    */
-  push(sessionId: string, text: string, now?: boolean): Promise<boolean>;
+  push(sessionId: string, text: string, now?: boolean, topic?: Topic): Promise<boolean>;
+  initializeWatch?(sessionId: string): void;
   /** 合成一句话的语音（mp3）和逐字时间；没配密钥或失败返回 null（只有字幕，按字数走） */
   /** voice：嘉宾用自己的音色；不给就是她的 */
   synthesize(text: string, signal: AbortSignal, voice?: string): Promise<{ audio: Uint8Array; timeline: Array<{ chars: number; atMs: number }> } | null>;
+  synthTimeoutMs?: () => number;
   /** 下播后提炼观众记忆用的模型 */
   distill?: DistillLlm;
   log?(level: 'info' | 'warn', message: string): void;
@@ -53,12 +63,21 @@ export interface ShowHooks {
   persist?(snapshot: LiveSnapshot | null): void;
   /** 游戏画面上舞台、撤下（OBS 抓游戏窗口、叠 HUD） */
   onGame?(source: GameSource | null): void;
+  /**
+   * 可选联动的同步失效通知（FEAT-DSH-004）：下播收尾（ending）、真正下播（offair）、
+   * 直播会话被替换（session-retired）或直播间连接断开（connection-lost）时，在失效动作的
+   * 同一同步段调用。实现方必须先于任何异步等待撤销原授权，迟到的 receipt/ACK 不产生新动作。
+   */
+  onLiveInvalidated?(detail: 'ending' | 'offair' | 'session-retired' | 'connection-lost'): void;
+  /** 本次内存中的直播身份或恢复状态已建立；消费者自行验证真实开始时间。 */
+  onLiveStarted?(): void;
 }
 
 /** 正在播的一场：插件重启后接着播要的东西 */
 export interface LiveSnapshot {
   sessionId: string;
-  roomId: number | null;
+  platform?: LivePlatform;
+  roomId: number | string | null;
   /** 观众记忆里这一场的 id（不记的房间为 null） */
   streamId: number | null;
   logFile: string | null;
@@ -74,6 +93,11 @@ export interface LiveSnapshot {
   gameSessionId?: string;
   /** 点单队列（插件重启后接着排） */
   orders?: OrderBookData;
+  /**
+   * 本场次的持久身份（FEAT-DSH-004 原事件元组的 streamEpoch）：重启续播沿用同一场次，
+   * 不因重连/重启更换；显式新开播（goLive）才是新场次。
+   */
+  robotEpoch?: string;
 }
 
 export interface ShowOptions {
@@ -113,8 +137,10 @@ export interface ShowStatus {
   pending: Record<string, number>;
   lines: SpokenLine[];
   stageWatchers: number;
+  outputCapabilities: ReturnType<Stage['outputCapabilities']>;
+  query: QueryResult | { kind: QueryResult['kind']; status: 'searching'; queryId: string; turn: number } | null;
   /** 当前连着的房间号（没连为 null） */
-  roomId: number | null;
+  roomId: number | string | null;
 }
 
 const TICK_MS = 200;
@@ -171,7 +197,6 @@ function whenNow(d: Date): string {
 }
 
 export class LiveShow {
-  readonly hub = new LiveHub();
   readonly stage = new Stage();
   /** 舞台上放视频（她用 play_video）：放完了告诉她 */
   readonly player = new Player(this.stage, (video, how, playedSec) => {
@@ -181,11 +206,14 @@ export class LiveShow {
   });
   private attention: LiveAttention;
   private memory: LiveMemory;
+  private query: ShowStatus['query'] = null;
   private onAir = false;
   private ending = false;
   private endingTimer: NodeJS.Timeout | null = null;
   private brain: BrainState = 'off';
   private brainSession: string | null = null;
+  private sessionGeneration = 0;
+  private sessionIdentity = 0;
   /**
    * 游戏线：另一个会话里的她，专门玩游戏（直播线回直播间，两边的请求同时跑、互不等待）。
    * 有游戏线时，直播间的事（主人的话也是）只推给直播线；游戏线这一轮停下就叫她接着玩
@@ -219,6 +247,7 @@ export class LiveShow {
   private turnRunning = false;
   private turnSince = 0;
   private pushing = false;
+  private endingPushIdentity: number | null = null;
   /** 道别已经推给她了：这一轮结束、话念完就收工 */
   private endingPushed = false;
   /** 边看边聊：正在放的视频里有什么、上次告诉她看到了哪一秒、什么时候告诉的 */
@@ -238,6 +267,8 @@ export class LiveShow {
   /** 排在弹幕前面的事：主人的话、开场、谢幕 */
   private priority: TopicBody[] = [];
   private speaking = 0;
+  /** The line already holding the microphone may finish across a disconnect. */
+  private activeSpeech = 0;
   /** 她写好、还没念完的话（包括排着队等嘴的）：导演看这个决定要不要推下一件 */
   private queued = 0;
   private lines: SpokenLine[] = [];
@@ -245,18 +276,40 @@ export class LiveShow {
   private logFile: string | null = null;
   private roomTimer: NodeJS.Timeout | null = null;
   private lastRoom = '';
-  private roomId: number | null = null;
+  private roomId: number | string | null = null;
+  private platform: LivePlatform = 'bilibili';
+  private awaitingBiliConnection = false;
   private unsubscribe: (() => void) | null = null;
   /** 记住这个直播间的观众：只有主人说这是自己的直播间才记（连别人的直播间旁观时不建档） */
   rememberViewers = false;
   /** 这一场记不记（开播时按 rememberViewers 定下来） */
   private memoryStream = false;
 
-  constructor(private readonly hooks: ShowHooks, private readonly options: ShowOptions) {
+  /** 直播间事件中枢：默认自建；测试可注入带确定性 source 的实例 */
+  readonly hub: LiveHub;
+
+  constructor(private readonly hooks: ShowHooks, private readonly options: ShowOptions, hub: LiveHub = new LiveHub()) {
+    this.hub = hub;
     mkdirSync(options.dataDir, { recursive: true });
     this.memory = new LiveMemory(new LiveMemoryStore(join(options.dataDir, 'live-memory.db')));
     this.attention = this.freshAttention();
     setHerNames(options.names);
+    this.watchHubState();
+  }
+
+  /**
+   * 连接状态真失效（FEAT-DSH-004）：订阅 hub 的真实 source 状态回调通道——连接离开
+   * connected（源断开/重连/换房间）在同一同步段撤销机器人授权；快速重连不会恢复旧授权。
+   * 这是断连失效的唯一权威来源，替代轮询发现（轮询可能错过快速断连窗口）。
+   */
+  private hubStateUnwatch: (() => void) | null = null;
+  private watchHubState(): void {
+    this.hubStateUnwatch?.();
+    this.hubStateUnwatch = this.hub.onStateChange((state, previous) => {
+      if (this.onAir && previous === 'connected' && state !== 'connected') {
+        this.hooks.onLiveInvalidated?.('connection-lost');
+      }
+    });
   }
 
   private freshAttention(): LiveAttention {
@@ -273,25 +326,54 @@ export class LiveShow {
   // ── 直播间连接 ─────────────────────────────────────
 
   connect(roomId: number, cookie: string, rememberViewers = false): LiveStatus {
-    this.rememberViewers = rememberViewers;
+    return this.connectTarget({ platform: 'bilibili', roomId, cookie }, rememberViewers);
+  }
+
+  connectTarget(config: LiveConnection, rememberViewers = false): LiveStatus {
+    const previous = this.hub.currentConfig;
+    const changed = previous && (previous.platform !== config.platform || previous.roomId !== config.roomId
+      || (previous.platform === 'bilibili' && config.platform === 'bilibili' && previous.cookie !== config.cookie)
+      || (previous.platform === 'douyin' && config.platform === 'douyin' && previous.bridgeUrl !== config.bridgeUrl));
+    if (changed || this.platform !== config.platform) this.retireSession();
+    this.rememberViewers = config.platform === 'bilibili' && rememberViewers;
+    if (config.platform === 'bilibili') this.awaitingBiliConnection = false;
+    this.platform = config.platform;
     this.unsubscribe?.();
-    const status = this.hub.connect({ platform: 'bilibili', roomId, cookie });
-    this.roomId = roomId;
+    const status = this.hub.connect(config);
+    this.roomId = config.roomId;
     this.unsubscribe = this.hub.subscribe((event, isUpdate) => this.observe(event, isUpdate));
     if (!this.roomTimer) this.roomTimer = setInterval(() => this.syncRoom(), 1000);
     return status;
   }
 
   disconnect(): void {
+    // 断订阅真失效（FEAT-DSH-004）：开播期间断开直播间连接，同一同步段撤销原授权。
+    if (this.onAir) this.hooks.onLiveInvalidated?.('connection-lost');
+    this.invalidateSession(this.onAir);
     this.unsubscribe?.();
     this.unsubscribe = null;
     this.hub.disconnect();
     this.roomId = null;
+    this.rememberViewers = false;
+    this.attention = this.freshAttention();
+    this.lastTopic = null;
+    this.lastRoom = '';
+    this.inbox = [];
+    this.stage.broadcast({ type: 'focus', userIds: [] });
+    this.stage.broadcast({ type: 'room', onAir: this.onAir });
+    this.stage.broadcast({ type: 'reload', scope: 'target' });
     if (this.roomTimer) clearInterval(this.roomTimer);
     this.roomTimer = null;
   }
 
-  /** 测试用：不连直播间也能往里塞事件（控制台的「模拟观众」） */
+  setPlatform(platform: LivePlatform): void {
+    if (this.platform === 'douyin' && platform === 'bilibili') this.awaitingBiliConnection = true;
+    this.disconnect();
+    this.retireSession();
+    this.platform = platform;
+  }
+
+  /** 测试用：不连直播间也能往里塞事件（控制台的「模拟观众」）。这是受控离线注入的可信入口 */
   inject(event: LiveEvent): void {
     // 先订阅再塞：反过来的话，没连直播间时塞的第一条事件谁也收不到（彩排里第一位进场的观众没被欢迎）
     if (!this.unsubscribe) this.unsubscribe = this.hub.subscribe((e, isUpdate) => this.observe(e, isUpdate));
@@ -316,11 +398,15 @@ export class LiveShow {
   private recordViewer(event: LiveEvent, isUpdate: boolean): void {
     const who = { uid: event.user.id, user: cleanName(event.user.name) };
     if (event.kind === 'gift') {
-      if (event.valueYuan > 0) this.record({ type: 'event', kind: 'gift', id: event.id, ...who, gift: cleanName(event.giftName), count: event.count, yuan: event.valueYuan });
+      if (event.valueKnown === false) {
+        this.record({ type: 'event', kind: 'gift', platform: event.platform, id: event.id, ...who, gift: cleanName(event.giftName), count: event.count, valueKnown: false });
+      } else if (event.valueYuan > 0) {
+        this.record({ type: 'event', kind: 'gift', id: event.id, ...who, gift: cleanName(event.giftName), count: event.count, yuan: event.valueYuan });
+      }
       return;
     }
     if (isUpdate) return;
-    if (event.kind === 'chat') this.record({ type: 'event', kind: 'chat', ...who, text: cleanText(event.text) });
+    if (event.kind === 'chat') this.record({ type: 'event', kind: 'chat', platform: event.platform, ...who, text: cleanText(event.text) });
     else if (event.kind === 'superchat') this.record({ type: 'event', kind: 'superchat', ...who, yuan: event.valueYuan, text: cleanText(event.text) });
     else if (event.kind === 'membership') this.record({ type: 'event', kind: 'membership', ...who, level: event.levelName, count: event.count, yuan: event.valueYuan });
   }
@@ -341,23 +427,66 @@ export class LiveShow {
 
   // ── 开播、下播 ─────────────────────────────────────
 
+  private retireSession(): void {
+    // 被替换的直播会话真失效（FEAT-DSH-004）：之前有直播会话才通知联动撤销其原授权。
+    const retiringSession = this.brainSession;
+    this.invalidateSession(false);
+    if (this.endingTimer) clearTimeout(this.endingTimer);
+    this.endingTimer = null;
+    this.ending = false;
+    this.endingPushed = false;
+    if (retiringSession) this.hooks.onLiveInvalidated?.('session-retired');
+  }
+
+  private invalidateSession(keepSession: boolean): void {
+    const keepEnding = keepSession && this.ending;
+    const endingInFlight = keepEnding && this.endingPushIdentity === this.sessionIdentity;
+    this.sessionGeneration++;
+    this.query = null;
+    this.stage.setOutputEpoch(keepSession && this.onAir && !this.ending ? randomUUID() : null);
+    if (!keepSession) {
+      this.sessionIdentity++;
+      this.brainSession = null;
+      this.gameSession = null;
+      this.endingPushIdentity = null;
+    }
+    if (!endingInFlight) this.pushing = false;
+    if (!keepEnding || !this.endingPushed) this.turnRunning = false;
+    this.queued = 0;
+    this.queuedGame = 0;
+    this.speaking = 0;
+    this.priority = keepEnding ? this.priority.filter((topic) => topic.kind === 'ending') : [];
+    this.resetGameLine();
+  }
+
   /** 开播：sessionId 是她直播用的会话（控制台刚开好的），身体先推开场 */
-  goLive(sessionId: string, gameSessionId?: string): void {
+  goLive(sessionId: string, gameSessionId?: string, opening?: string): void {
+    if (this.onAir && this.brainSession === sessionId && this.gameSession === (gameSessionId ?? null)) return;
+    this.retireSession();
     this.brainSession = sessionId;
     this.gameSession = gameSessionId ?? null;
-    if (this.onAir) return;
+    if (this.onAir) {
+      this.stage.setOutputEpoch(randomUUID());
+      this.hooks.onLiveStarted?.();
+      return;
+    }
     this.resetGameLine();
     this.onAir = true;
     this.ending = false;
+    this.showEpoch = randomUUID();
+    this.stage.setOutputEpoch(randomUUID());
     this.endingPushed = false;
     this.turnRunning = false;
     this.attention = this.freshAttention();
     this.liveSince = Date.now();
+    this.publicChatLiveStartedAtMs = this.liveSince;
+    this.hooks.onLiveStarted?.();
     this.spoken = 0;
     // 别人的直播间（旁观、试播）不留任何记忆：不建档，也不写这场的回顾
     this.memoryStream = this.rememberViewers;
     if (this.memoryStream) this.memory.begin(Date.now());
-    this.priority = [{ kind: 'opening' }];
+    this.hooks.initializeWatch?.(sessionId);
+    this.priority = [{ kind: 'opening', text: opening }];
     this.inbox = [];
     this.lines = [];
     this.orders = new OrderBook();
@@ -373,6 +502,7 @@ export class LiveShow {
   /** 插件重启后接着播（同一个会话、同一场记忆和记录）：先告诉她断了多久 */
   resumeLive(snapshot: LiveSnapshot, now = Date.now()): void {
     if (this.onAir) return;
+    this.retireSession();
     this.brainSession = snapshot.sessionId;
     this.gameSession = snapshot.gameSessionId ?? null;
     this.resetGameLine();
@@ -384,15 +514,25 @@ export class LiveShow {
     }
     this.onAir = true;
     this.ending = false;
+    // 续播是同一场次：沿用存档里的场次身份，不因插件重启更换（FEAT-DSH-004）。
+    // 存档没有场次身份（旧格式/丢失）时保持为空：直播照常续播，但机器人来源因
+    // 无法证明同场次而保持拒绝，不得凭空生成新场次身份重放旧互动。
+    this.showEpoch = snapshot.robotEpoch ?? '';
+    this.stage.setOutputEpoch(randomUUID());
     this.endingPushed = false;
     this.turnRunning = false;
     this.attention = this.freshAttention();
     this.memoryStream = snapshot.streamId !== null;
     if (snapshot.streamId !== null) this.memory.resume(snapshot.streamId);
     this.liveSince = snapshot.startedAt ?? snapshot.at;
+    // Legacy snapshots also write the display fallback to startedAt.  Their
+    // format cannot distinguish that fallback from an actual start boundary.
+    this.publicChatLiveStartedAtMs = null;
+    this.hooks.onLiveStarted?.();
     this.spoken = snapshot.spokenChars ?? 0;
     this.orders = new OrderBook(snapshot.orders);
     this.publishOrders(false);
+    this.hooks.initializeWatch?.(snapshot.sessionId);
     this.priority = [{ kind: 'resumed', gapSec: Math.max(1, Math.round((now - snapshot.at) / 1000)), ...(playing ? { playing: true } : {}) }];
     this.inbox = [];
     this.logFile = snapshot.logFile;
@@ -418,11 +558,14 @@ export class LiveShow {
   private persistLive(now = Date.now()): void {
     if (!this.onAir || !this.brainSession) return;
     this.persistedAt = now;
-    this.hooks.persist?.({ sessionId: this.brainSession, roomId: this.roomId, streamId: this.memoryStream ? this.memory.currentStream : null, logFile: this.logFile, at: now, startedAt: this.liveSince, spokenChars: this.spoken, ...(this.gameOn || this.resumingGame ? { playing: true } : {}), ...(this.gameSession ? { gameSessionId: this.gameSession } : {}), ...(this.orders.open().length || this.orders.shown().length ? { orders: this.orders.toJSON() } : {}) });
+    this.hooks.persist?.({ sessionId: this.brainSession, platform: this.platform, roomId: this.roomId, streamId: this.memoryStream ? this.memory.currentStream : null, logFile: this.logFile, at: now, startedAt: this.liveSince, spokenChars: this.spoken, ...(this.showEpoch ? { robotEpoch: this.showEpoch } : {}), ...(this.gameOn || this.resumingGame ? { playing: true } : {}), ...(this.gameSession ? { gameSessionId: this.gameSession } : {}), ...(this.orders.open().length || this.orders.shown().length ? { orders: this.orders.toJSON() } : {}) });
   }
 
   private liveSince = 0;
+  private publicChatLiveStartedAtMs: number | null = null;
   private spoken = 0;
+  /** 本场次身份（FEAT-DSH-004）：goLive 生成、resumeLive 沿用存档；重连不换。 */
+  private showEpoch = '';
 
   /** 这场播了多久、她念了多少字 */
   stats(now = Date.now()): { liveMs: number; spokenChars: number } {
@@ -433,8 +576,19 @@ export class LiveShow {
   endLive(): void {
     if (!this.onAir || this.ending) return;
     this.ending = true;
+    // 下播收尾真失效（FEAT-DSH-004）：进入道别期即撤销原授权，迟到的 receipt/ACK 不产生新动作。
+    this.hooks.onLiveInvalidated?.('ending');
+    this.query = null;
+    this.stage.setOutputEpoch(null);
     this.priority.unshift({ kind: 'ending', summary: '' });
     this.endingTimer = setTimeout(() => this.finish(), ENDING_GRACE_MS);
+  }
+
+  /** 抖音本地场次直接收尾，不再创建道别合成。 */
+  endLiveImmediately(): void {
+    if (!this.onAir) return;
+    this.retireSession();
+    this.finish();
   }
 
   private finish(): void {
@@ -443,12 +597,17 @@ export class LiveShow {
     if (!this.onAir) return;
     this.stopVideo('off');
     this.onAir = false;
+    // 真正下播真失效（FEAT-DSH-004）：结束这场直播即撤销原授权（幂等，ending 已撤过则无操作）。
+    this.hooks.onLiveInvalidated?.('offair');
+    this.stage.setOutputEpoch(null);
     this.ending = false;
     this.endingPushed = false;
     this.priority = [];
     // 游戏线收手：这一轮结束，不再叫她
     if (this.gameSession) {
+      const generation = this.sessionGeneration;
       void this.hooks.push(this.gameSession, GAME_LINE_END, this.gameTurnRunning).catch(() => false).then(() => {
+        if (generation !== this.sessionGeneration) return;
         for (const wake of [...this.attentionWaiters]) wake();
       });
     }
@@ -480,6 +639,7 @@ export class LiveShow {
 
   /** 直播线把话交给游戏线（开游戏、观众给游戏出的主意、让它收手）；没开游戏线返回 false */
   toGameLine(text: string, who = '', now = Date.now()): boolean {
+    assertBiliCurrent();
     if (!this.onAir || !this.gameSession || !text.trim()) return false;
     // 直播线交接的那条消息不念：由游戏里的她点名回观众（原话由程序附上，不靠直播线转述），再去做
     const said = originalWords(this.lastTopic);
@@ -599,9 +759,11 @@ export class LiveShow {
       this.record({ type: 'topic', seq: ++this.seq, kind: 'game', line: 'game' });
     }
     const running = this.gameTurnRunning;
+    const generation = this.sessionGeneration;
     this.gamePushing = true;
     try {
       const ok = await this.hooks.push(this.gameSession, text, running);
+      if (generation !== this.sessionGeneration) return;
       if (!ok) {
         if (mail) this.gameMail.unshift(mail);
         if (now - this.gameLineWarnedAt > 60_000) {
@@ -617,7 +779,7 @@ export class LiveShow {
       // 插进她这一轮的话：叫醒在等的 game_continue（有游戏线时只有游戏线在等），不然要等游戏里下一件事才看得到
       else for (const wake of [...this.attentionWaiters]) wake();
     } finally {
-      this.gamePushing = false;
+      if (generation === this.sessionGeneration) this.gamePushing = false;
     }
   }
 
@@ -636,6 +798,7 @@ export class LiveShow {
     this.attention.minChatPicks = gameOn ? GAME_CHAT_PICKS : 0;
     if (this.gameSession) void this.directGameLine(now);
     if (this.pushing) return;
+    if (this.ending && this.activeSpeech > 0) return;
     // 她在玩游戏、这一轮还没完（在 game_continue 里等、在做事）：直播间的事照样推给她，插进她这一轮的下一步
     // （有游戏线时游戏在另一个会话里，直播线照平常一件一件来）
     if (this.turnRunning && this.game && !this.gameSession) return this.directGame(now);
@@ -660,7 +823,8 @@ export class LiveShow {
     if (this.queued >= GAME_MOUTH_BACKLOG) return;
     const topic = this.takeLive(now);
     if (!topic) return;
-    if (!(await this.deliver(topic, now, true))) return;
+    const generation = this.sessionGeneration;
+    if (!(await this.deliver(topic, now, true)) || generation !== this.sessionGeneration) return;
     this.gamePushedAt = Date.now();
     for (const wake of [...this.attentionWaiters]) wake();
   }
@@ -669,7 +833,7 @@ export class LiveShow {
   private takeLive(now: number): Topic | null {
     const body = this.priority.shift();
     if (body) return { ...body, id: `p-${now}`, priority: 200, heat: this.attention.heat(now), createdAt: now };
-    const topic = this.attention.next(now);
+    const topic = this.nextAttention(now);
     return topic && topic.kind !== 'idle' ? topic : null;
   }
 
@@ -683,15 +847,28 @@ export class LiveShow {
 
   /** 把一件事推进她的会话；推成了返回 true */
   private async deliver(topic: Topic, now: number, midTurn = false): Promise<boolean> {
+    const generation = this.sessionGeneration;
+    const identity = this.sessionIdentity;
+    const ending = topic.kind === 'ending';
+    this.pushing = true;
     this.seq += 1;
     const focus = focusOf(topic);
     if (focus.length) this.stage.broadcast({ type: 'focus', userIds: focus });
     // to：这一轮她回应的观众（uid）；接下来的 say 就是她这一轮说的
     this.record({ type: 'topic', seq: this.seq, kind: topic.kind, ...(focus.length ? { to: focus } : {}) });
     this.lastTopic = topic;
+    if (topic.kind === 'opening' && topic.text) {
+      try {
+        await this.say(topic.text, '', new AbortController().signal, 'live', undefined, true);
+        return generation === this.sessionGeneration;
+      } finally {
+        if (generation === this.sessionGeneration) this.pushing = false;
+      }
+    }
     const d = new Date(now);
-    const text = topicText(topic, {
-      viewerCard: (u: LiveUser) => this.memory.viewerCard(u, now),
+    const prompt = topicText(topic, {
+      platform: this.platform,
+      viewerCard: (u: LiveUser) => this.platform === 'bilibili' ? this.memory.viewerCard(u, now) : '',
       lastRecap: topic.kind === 'opening' && this.memoryStream ? this.memory.lastRecap() : undefined,
       today: topic.kind === 'opening' || topic.kind === 'ending' ? whenNow(d) : undefined,
       justSaid: topic.kind === 'ending' ? this.lines.filter((l) => now - l.at < JUST_SAID_MS).slice(-JUST_SAID_LINES).map((l) => l.text) : undefined,
@@ -704,10 +881,15 @@ export class LiveShow {
       gameOff: !!this.gameSession && !this.gameOn && !this.resumingGame && topic.kind === 'owner',
       orders: this.gameSession ? this.orders.summary() || undefined : undefined,
     });
-    this.pushing = true;
+    const text = this.platform === 'douyin' ? `当前是抖音只读接入 / 本地舞台，不向抖音发送消息。\n${prompt}` : prompt;
+    if (ending) this.endingPushIdentity = identity;
     this.setBrain('thinking', topicLabel(topic));
     try {
-      const ok = await this.hooks.push(this.brainSession!, text, midTurn);
+      const ok = await this.hooks.push(this.brainSession!, text, midTurn, topic);
+      const current = ending
+        ? this.ending && this.sessionIdentity === identity && this.endingPushIdentity === identity
+        : generation === this.sessionGeneration;
+      if (!current) return false;
       if (!ok) {
         // 她的会话不在线（DSH 重启过、会话被关了）：要紧的事放回去，等控制台重新开播
         if (topic.kind === 'opening' || topic.kind === 'ending' || topic.kind === 'owner') this.priority.unshift(topic);
@@ -719,7 +901,12 @@ export class LiveShow {
       if (topic.kind === 'ending') this.endingPushed = true;
       return true;
     } finally {
-      this.pushing = false;
+      if (ending && this.sessionIdentity === identity && this.endingPushIdentity === identity) {
+        this.endingPushIdentity = null;
+        this.pushing = false;
+      } else if (!ending && generation === this.sessionGeneration) {
+        this.pushing = false;
+      }
     }
   }
 
@@ -735,7 +922,7 @@ export class LiveShow {
   }
 
   /** 她这一轮结束了：话念完以后导演再推下一件 */
-  turnEnded(sessionId: string): void {
+  turnEnded(sessionId: string, completed = true): void {
     if (sessionId === this.gameSession && sessionId !== this.brainSession) {
       this.gameTurnRunning = false;
       this.gameTurnEndedAt = Date.now();
@@ -750,7 +937,7 @@ export class LiveShow {
   private take(now: number): Topic | null {
     const body = this.priority.shift();
     if (body) return { ...body, id: `p-${now}`, priority: 200, heat: this.attention.heat(now), createdAt: now };
-    const topic = this.attention.next(now);
+    const topic = this.nextAttention(now);
     // 弹幕、礼物这些照常先回；没别的事时，先说收件箱，再说在放的视频（不用她找话说）
     if (topic && topic.kind !== 'idle') return topic;
     if (this.inbox.length) {
@@ -759,6 +946,10 @@ export class LiveShow {
     }
     if (this.player.current) return this.watching(now);
     return topic;
+  }
+
+  private nextAttention(now: number): Topic | null {
+    return this.attention.next(now);
   }
 
   /** 边看边聊：她安静一会儿了，视频又往下放了一段，这段有人说话或者原视频有弹幕，就告诉她 */
@@ -800,47 +991,68 @@ export class LiveShow {
   }
 
   /** 念她写的话：合成语音、交给舞台、等念完 */
-  async say(raw: string, mood: string, signal: AbortSignal, line: 'live' | 'game' = 'live'): Promise<string> {
-    const text = speakable(raw);
+  async say(raw: string, mood: string, signal: AbortSignal, line: 'live' | 'game' = 'live', owned?: OwnedSpeech, literal = false): Promise<string> {
+    const text = literal ? raw : speakable(raw);
     if (!text) return '';
+    const generation = this.sessionGeneration;
+    const current = () => generation === this.sessionGeneration && this.onAir
+      && (!owned || (owned.valid() && !owned.signal.aborted && !this.ending && this.stage.outputEpoch === owned.owner.epoch));
     // 嘴两条线共用、按先后念：游戏线的话一句不丢（死了、危险、拿到装备都在这里说）；直播线推下一件事时不等游戏线的话
     const game = line === 'game';
     this.queued += 1;
     if (game) this.queuedGame += 1;
     return this.stage.withMic(async () => {
+      if (generation !== this.sessionGeneration) return '';
+      if (!current()) {
+        this.queued -= 1;
+        if (game) this.queuedGame -= 1;
+        return '';
+      }
+      this.activeSpeech += 1;
       this.speaking += 1;
       this.attention.speechStarted();
       this.setBrain('speaking');
       const start = Date.now();
+      let committed = false;
       try {
         let speech: { audio: Uint8Array; timeline: Array<{ chars: number; atMs: number }> } | null = null;
         // 合成一段平时不到 2 秒：一次最多等 SYNTH_TIMEOUT_MS，卡住了马上再试一次（实测豆包偶尔一个请求一直不回，等满两分钟直播就冷场了）
         for (let attempt = 1; attempt <= 2 && !speech && !signal.aborted; attempt++) {
           try {
-            speech = await this.hooks.synthesize(text, AbortSignal.any([signal, AbortSignal.timeout(SYNTH_TIMEOUT_MS)]));
+            speech = await this.hooks.synthesize(text, AbortSignal.any([signal, AbortSignal.timeout(this.hooks.synthTimeoutMs?.() ?? SYNTH_TIMEOUT_MS)]));
           } catch (err) {
             this.hooks.log?.('warn', `语音合成失败（第 ${attempt} 次）：${(err as Error).message}`);
           }
         }
+        if (!current()) return '';
         const id = randomUUID();
         const estimateMs = estimateSpeechMs(text);
         const done = this.stage.waitSaid(id, estimateMs, signal);
+        const audioDone = speech ? this.stage.waitAudio(id, estimateMs, signal) : Promise.resolve('unknown' as const);
         this.stage.broadcast({
           type: 'say', id, text, mood, estimateMs,
           audio: speech ? Buffer.from(speech.audio).toString('base64') : null,
           ...(speech?.timeline.length ? { timeline: speech.timeline } : {}),
+          ...(owned ? { owner: owned.owner } : {}),
         });
+        committed = true;
         await done;
+        await audioDone;
       } finally {
-        this.speaking -= 1;
-        this.queued -= 1;
-        if (game) this.queuedGame -= 1;
-        this.attention.speechEnded(Date.now());
-        this.lines = [...this.lines, { text, mood, at: start }].slice(-RECENT_LINES);
-        this.herLines.push(text);
-        this.spoken += [...text].length;
-        this.record({ type: 'say', text, mood, start, end: Date.now(), ...(game ? { line: 'game' } : {}) });
-        this.setBrain(!this.onAir ? 'off' : this.turnRunning ? 'thinking' : 'listening');
+        this.activeSpeech -= 1;
+        if (generation === this.sessionGeneration) {
+          this.speaking -= 1;
+          this.queued -= 1;
+          if (game) this.queuedGame -= 1;
+          this.attention.speechEnded(Date.now());
+          if (committed) {
+            this.lines = [...this.lines, { text, mood, at: start }].slice(-RECENT_LINES);
+            this.herLines.push(text);
+            this.spoken += [...text].length;
+            this.record({ type: 'say', text, mood, start, end: Date.now(), ...(game ? { line: 'game' } : {}) });
+          }
+          this.setBrain(!this.onAir ? 'off' : this.turnRunning ? 'thinking' : 'listening');
+        }
       }
       return text;
     }, game ? 1 : 0);
@@ -853,31 +1065,43 @@ export class LiveShow {
   async guestSay(who: string, raw: string, voice: string, signal: AbortSignal): Promise<string> {
     const text = speakable(raw);
     if (!text || !this.onAir) return '';
+    const generation = this.sessionGeneration;
+    let committed = false;
     this.queued += 1;
     try {
       await this.stage.withMic(async () => {
-        const start = Date.now();
-        let speech: Awaited<ReturnType<ShowHooks['synthesize']>> = null;
-        for (let attempt = 1; attempt <= 2 && !speech && !signal.aborted; attempt++) {
-          speech = await this.hooks.synthesize(text, AbortSignal.any([signal, AbortSignal.timeout(SYNTH_TIMEOUT_MS)]), voice).catch((err) => {
-            this.hooks.log?.('warn', `嘉宾的语音合成失败（第 ${attempt} 次）：${(err as Error).message}`);
-            return null;
+        if (generation !== this.sessionGeneration) return;
+        this.activeSpeech += 1;
+        try {
+          const start = Date.now();
+          let speech: Awaited<ReturnType<ShowHooks['synthesize']>> = null;
+          for (let attempt = 1; attempt <= 2 && !speech && !signal.aborted; attempt++) {
+            speech = await this.hooks.synthesize(text, AbortSignal.any([signal, AbortSignal.timeout(this.hooks.synthTimeoutMs?.() ?? SYNTH_TIMEOUT_MS)]), voice).catch((err) => {
+              this.hooks.log?.('warn', `嘉宾的语音合成失败（第 ${attempt} 次）：${(err as Error).message}`);
+              return null;
+            });
+          }
+          const id = randomUUID();
+          const estimateMs = estimateSpeechMs(text);
+          const done = this.stage.waitSaid(id, estimateMs, signal);
+          const audioDone = speech ? this.stage.waitAudio(id, estimateMs, signal) : Promise.resolve('unknown' as const);
+          this.stage.broadcast({
+            type: 'say', id, text, mood: '', estimateMs, speaker: who,
+            audio: speech ? Buffer.from(speech.audio).toString('base64') : null,
+            ...(speech?.timeline.length ? { timeline: speech.timeline } : {}),
           });
+          committed = true;
+          await done;
+          await audioDone;
+          if (generation === this.sessionGeneration) this.record({ type: 'guest', who, text, start, end: Date.now() });
+        } finally {
+          this.activeSpeech -= 1;
         }
-        const id = randomUUID();
-        const estimateMs = estimateSpeechMs(text);
-        const done = this.stage.waitSaid(id, estimateMs, signal);
-        this.stage.broadcast({
-          type: 'say', id, text, mood: '', estimateMs, speaker: who,
-          audio: speech ? Buffer.from(speech.audio).toString('base64') : null,
-          ...(speech?.timeline.length ? { timeline: speech.timeline } : {}),
-        });
-        await done;
-        this.record({ type: 'guest', who, text, start, end: Date.now() });
       });
     } finally {
-      this.queued -= 1;
+      if (generation === this.sessionGeneration) this.queued -= 1;
     }
+    if (generation !== this.sessionGeneration || !committed) return '';
     this.ownerSay(raw, who);
     return text;
   }
@@ -886,10 +1110,37 @@ export class LiveShow {
     return this.brainSession;
   }
 
+  get currentSessionGeneration(): number {
+    return this.sessionIdentity;
+  }
+
+  /**
+   * 本场次的持久身份（FEAT-DSH-004 原事件元组的 streamEpoch）：开播时生成、
+   * 重启续播沿用存档值；重连直播间不更换。
+   */
+  get streamEpochId(): string {
+    return this.showEpoch;
+  }
+
+  /** 原直播开始时间；旧存档缺失时不给输出侧推测一个时间。 */
+  get liveEpochStartedAtMs(): number | null {
+    return this.onAir ? this.publicChatLiveStartedAtMs : null;
+  }
+
+  /** 是否已进入下播收尾（道别/谢幕）：机器人联动在此同步失去新动作资格。 */
+  get isEnding(): boolean {
+    return this.ending;
+  }
+
   // ── 她的工具用到的 ──────────────────────────────────
+
+  get canLookupBiliViewer(): boolean {
+    return this.platform === 'bilibili' && !this.awaitingBiliConnection;
+  }
 
   /** 按她看到的名字（或 UID）在这场直播最近的事件里找观众；找不到、对不上好几位时带着候选（见 core/viewerLookup） */
   lookupViewer(who: string): ViewerLookup {
+    if (!this.canLookupBiliViewer) return { kind: 'missing', suggestions: [] };
     return lookupViewer(who, this.hub.recentEvents(), { simulatedPrefix: SIMULATED_PREFIX });
   }
 
@@ -928,26 +1179,28 @@ export class LiveShow {
 
   /** 这位观众认不认识：这场里出现过，或者观众记忆里有他（私信只发给认识的人） */
   knowsViewer(uid: string): boolean {
-    return this.hub.recentEvents().some((e) => e.user.id === uid) || !!this.memory.store.getViewer('bilibili', uid);
+    return this.canLookupBiliViewer && (this.hub.recentEvents().some((e) => e.platform === 'bilibili' && e.user.id === uid) || !!this.memory.store.getViewer('bilibili', uid));
   }
 
   /** 这位观众说过「忘了我」：不看、不记 */
   optedOut(uid: string): boolean {
-    return this.memory.store.isOptedOut('bilibili', uid);
+    return this.platform === 'bilibili' && this.memory.store.isOptedOut('bilibili', uid);
   }
 
   /** 主人拉黑了这位观众：不欢迎、不回、不记、不看主页、不私信 */
   isBlocked(uid: string): boolean {
-    return !!uid && !!this.options.blocked?.(uid);
+    return this.platform === 'bilibili' && !!uid && !!this.options.blocked?.(uid);
   }
 
   /** 她看了这位观众的主页：自己的直播间里记一句，下次见到他卡片里会提 */
   rememberProfile(uid: string, summary: string): void {
+    assertBiliCurrent();
     if (this.memoryStream && this.memory.store.getViewer('bilibili', uid)) this.memory.store.setAppraisal('bilibili', uid, { summary, at: Date.now() });
   }
 
   /** 停下正在放的视频（她让停的、下播），不再听写后面的 */
   stopVideo(how = 'stopped') {
+    assertBiliCurrent();
     this.endWatch(how);
     return this.player.stop();
   }
@@ -957,6 +1210,7 @@ export class LiveShow {
    * done：不放了的时候（放完、停下、换掉、下播）告诉调用的人放了多久、这期间她说了什么
    */
   playVideo(request: PlayRequest, notes?: VideoNotes, done?: (end: VideoEnd) => void) {
+    assertBiliCurrent();
     const replaced = this.player.current;
     this.endWatch('replaced');
     const video = this.player.play(request);
@@ -971,6 +1225,7 @@ export class LiveShow {
    * doing 写在提示符上（她正在干什么）
    */
   toolCall(name: string, detail: string, doing?: string): void {
+    assertBiliCurrent();
     if (!this.onAir) return;
     this.brain = 'thinking';
     this.stage.broadcast({ type: 'tool', name, detail, doing });
@@ -983,6 +1238,7 @@ export class LiveShow {
 
   /** 终端里记一行身体自己在做的事（后台听写视频之类）：不是她调的工具，不改她的状态 */
   note(tag: string, text: string): void {
+    assertBiliCurrent();
     if (this.onAir) this.stage.broadcast({ type: 'note', tag, text });
   }
 
@@ -1023,6 +1279,22 @@ export class LiveShow {
     });
   }
 
+  cancelQuery(epoch: string, queryId: string): void {
+    if (this.stage.outputEpoch !== epoch || this.query?.queryId !== queryId) return;
+    this.query = { kind: this.query.kind, queryId, status: 'cancelled', evidenceText: '', sources: [] };
+  }
+
+  queryFeedback(epoch: string, signal: AbortSignal, value: NonNullable<ShowStatus['query']>, turn?: number, elapsedMs?: number): boolean {
+    if (!this.onAir || this.ending || signal.aborted || this.stage.outputEpoch !== epoch) return false;
+    this.query = value;
+    if (value.status === 'searching') {
+      const label = value.kind === 'weather' ? '天气' : '公开资料';
+      this.stage.broadcast({ type: 'tool', name: value.kind, detail: '', doing: `正在查询${label}` });
+    }
+    this.record({ type: 'query', queryId: value.queryId, kind: value.kind, turn: turn ?? ('turn' in value ? value.turn : undefined), phase: value.status, elapsedMs, sources: 'sources' in value ? value.sources.length : 0 });
+    return true;
+  }
+
   get isOnAir(): boolean {
     return this.onAir;
   }
@@ -1046,6 +1318,8 @@ export class LiveShow {
       pending: snap.pending,
       lines: this.lines,
       stageWatchers: this.stage.watchers,
+      outputCapabilities: this.stage.outputCapabilities(),
+      query: this.query,
       roomId: this.roomId,
     };
   }
@@ -1057,10 +1331,11 @@ export class LiveShow {
     mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     this.logFile = join(dir, `${stamp}.jsonl`);
-    this.record({ type: 'begin', roomId: this.roomId });
+    this.record({ type: 'begin', platform: this.platform, roomId: this.roomId });
   }
 
   private record(entry: Record<string, unknown>): void {
+    assertBiliCurrent();
     if (!this.logFile) return;
     try {
       appendFileSync(this.logFile, JSON.stringify({ t: Date.now(), ...entry }) + '\n');
@@ -1126,12 +1401,13 @@ function stageUser(user: LiveUser): StageUser {
 /** 直播事件 → 舞台显示用（清洗过的名字和文字；点赞不上舞台） */
 function toStage(event: LiveEvent): StageLiveEvent | null {
   const user = stageUser(event.user);
+  const platform = event.platform;
   switch (event.kind) {
-    case 'chat': return { kind: 'chat', id: event.id, user, text: cleanText(event.text), ...(event.stickerUrl ? { sticker: event.stickerUrl } : {}) };
-    case 'gift': return { kind: 'gift', id: event.id, user, gift: cleanName(event.giftName), count: event.count, yuan: event.valueYuan };
-    case 'superchat': return { kind: 'superchat', id: event.id, user, text: cleanText(event.text), yuan: event.valueYuan };
-    case 'membership': return { kind: 'membership', id: event.id, user, level: cleanName(event.levelName), count: event.count };
-    case 'enter': case 'follow': return { kind: event.kind, id: event.id, user };
+    case 'chat': return { kind: 'chat', id: event.id, user, platform, text: cleanText(event.text), ...(event.stickerUrl ? { sticker: event.stickerUrl } : {}) };
+    case 'gift': return { kind: 'gift', id: event.id, user, platform, gift: cleanName(event.giftName), count: event.count, yuan: event.valueYuan, valueKnown: event.valueKnown };
+    case 'superchat': return { kind: 'superchat', id: event.id, user, platform, text: cleanText(event.text), yuan: event.valueYuan };
+    case 'membership': return { kind: 'membership', id: event.id, user, platform, level: cleanName(event.levelName), count: event.count };
+    case 'enter': case 'follow': return { kind: event.kind, id: event.id, user, platform };
     default: return null;
   }
 }

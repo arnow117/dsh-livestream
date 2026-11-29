@@ -1,10 +1,14 @@
 /**
- * 舞台页的状态：只从事件流来（protocol.ts）。挂件都读这里，不发请求、不含逻辑。
- * 唯一往回发的是「这句念完了」（出声的页面才发；预览页静音、不回执）。
+ * 舞台页状态由事件流驱动，挂件读取这里的状态。正式页面按播放结果发送
+ * said、audio 和 media 回执；preview 静音且不发送回执。
  */
 
-import type { BrainState, CharacterManifest, GameSource, GameStatus, StageEvent, StageLiveEvent, StageOrder, StageUser, TemplateManifest } from './protocol';
+import { OWNED_OUTPUT_PROTOCOL, type BrainState, type CharacterManifest, type GameSource, type GameStatus, type StageEvent, type StageLiveEvent, type StageOrder, type StageOutputOwner, type StageUser, type TemplateManifest } from './protocol';
+import { applyPreviewDraft, clearPreviewDraft, registerDraftNotifier } from './layout';
+import { setDesignEditTarget, setDesignLocked } from './designEdit';
+import { ASSET_SLOTS, assetLimitOf, parseStagePreviewDraft, type AssetSlot, type StageDesignSnapshot } from '../shared/stageDesign';
 import { type FxEvent, giftTier, pick, triggersOf } from './triggers';
+import { notifyLocalStageDisconnect, type LocalStageCommandEvent } from '../shared/localStage';
 
 export interface ChatRow {
   id: string;
@@ -109,6 +113,8 @@ export interface StageState {
   connected: boolean;
   character: CharacterManifest | null;
   template: TemplateManifest | null;
+  /** 主人保存的舞台设计（REQ-023）：hello 或 stage-design 事件带来，null 时按默认设计 */
+  design: StageDesignSnapshot | null;
   brain: BrainState;
   brainDetail: string;
   line: Line | null;
@@ -125,6 +131,8 @@ export interface StageState {
   onAir: boolean;
   phase: ShowPhase;
   stats: ShowStats;
+  /** 正式谢幕时冻结的本场汇总，独立于目标重载后的活动数据。 */
+  endingSummary: { stats: ShowStats; tokens: number; endedAt: number } | null;
   /** 这场直播她用掉的 token */
   tokens: number;
   model: string;
@@ -205,9 +213,9 @@ function startUpdating(): void {
 }
 
 let state: StageState = {
-  connected: false, character: null, template: null, brain: 'off', brainDetail: '', line: null, lineEndedAt: 0,
+  connected: false, character: null, template: null, design: null, brain: 'off', brainDetail: '', line: null, lineEndedAt: 0,
   chats: [], alerts: [], focus: new Set(), reply: [], replySeq: 0, onAir: false, needsClick: false,
-  phase: wasUpdating() ? 'updating' : 'waiting', stats: freshStats(), tokens: 0, model: '', term: [], media: null, board: '', orders: [], notice: '', game: null, gameStatus: null, fx: [], reaction: null,
+  phase: wasUpdating() ? 'updating' : 'waiting', stats: freshStats(), endingSummary: null, tokens: 0, model: '', term: [], media: null, board: '', orders: [], notice: '', game: null, gameStatus: null, fx: [], reaction: null,
 };
 const subscribers = new Set<() => void>();
 
@@ -227,10 +235,13 @@ function update(change: (s: StageState) => StageState): void {
 
 // ── 连接 ─────────────────────────────────────────────
 
-const params = new URLSearchParams(location.search);
+// Node 测试环境无 location（layout 经 store 取 previewBlobUrl 会加载本模块）：无 location 时按空参数处理
+const params = new URLSearchParams(typeof location !== 'undefined' ? location.search : '');
 export const token = params.get('token') ?? '';
 /** 控制台里的预览：静音、不回执 */
 export const preview = params.get('preview') === '1';
+let watcherId = '';
+export function currentWatcherId(): string { return watcherId; }
 /** 控制台里刚换了主题：预览页演示一遍开场动画和直播中的样子（只在预览页、没在播的时候） */
 const demo = preview && params.has('demo');
 
@@ -243,16 +254,115 @@ let audio: HTMLAudioElement | null = null;
 let audioLine: string | null = null;
 let pendingClick: (() => void) | null = null;
 
-function said(id: string): void {
-  if (!preview) void fetch(`/said?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}`, { method: 'POST' }).catch(() => {});
+function said(id: string, audioEnded = false): void {
+  if (!preview) void fetch(`/said?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}${audioEnded ? `&audio=ended&watcher=${encodeURIComponent(watcherId)}` : ''}`, { method: 'POST' }).catch(() => {});
 }
 
-function endLine(id: string): void {
+function audioError(id: string): void {
+  if (!preview) void fetch(`/audio?id=${encodeURIComponent(id)}&state=error&token=${encodeURIComponent(token)}&watcher=${encodeURIComponent(watcherId)}`, { method: 'POST' }).catch(() => {});
+}
+
+function endLine(id: string, audioEnded = false): void {
   update((s) => (s.line?.id === id ? { ...s, line: null, lineEndedAt: Date.now() } : s));
-  said(id);
+  said(id, audioEnded);
+}
+
+interface PendingOwned {
+  owner: StageOutputOwner;
+  id: string;
+  version: number;
+  started: boolean;
+  revoked: boolean;
+  player: HTMLAudioElement | null;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+let connectionVersion = 0;
+let outputEpoch: string | null = null;
+let pendingOwned: PendingOwned | null = null;
+let activeSource: EventSource | null = null;
+
+// 本机舞台控制命令（T002）：main.tsx 注册执行器；store 只分发，不进 latest、不进任何正式回执。
+// 多条命令按 seq 到达；早于注册的命令（页面刚连上）由宿主 pending 超时兜底。
+let localStageCommandHandler: ((event: Extract<StageEvent, { type: 'local-stage-command' }>) => void) | null = null;
+export function registerLocalStageCommand(handler: (event: Extract<StageEvent, { type: 'local-stage-command' }>) => void): void {
+  localStageCommandHandler = handler;
+}
+// 试播失效源（T002）：正式输出代次变化、开播即清除投影（窗口失联/退出/关窗由各自路径处理）
+let localStageInvalidateHandler: (() => void) | null = null;
+export function registerLocalStageInvalidate(handler: () => void): void {
+  localStageInvalidateHandler = handler;
+}
+// 连接失效源（T002）：SSE 断开与 pagehide 同步通知本机舞台会话（注册器在 shared/localStage，
+// 舞台页订阅；在途 attach 与打开凭证的作废由拆链路径直接驱动，不依赖 React 观察 connected）
+
+function revokeOwned(owner?: StageOutputOwner): void {
+  const pending = pendingOwned;
+  if (!pending || pending.started || (owner && (owner.epoch !== pending.owner.epoch || owner.turn !== pending.owner.turn))) return;
+  pending.revoked = true;
+  pending.player?.pause();
+  if (pending.timer) clearTimeout(pending.timer);
+  pendingClick = null;
+  update((s) => ({ ...s, line: s.line?.id === pending.id ? null : s.line, needsClick: false }));
+  pendingOwned = null;
+}
+
+function onOwnedSay(event: Extract<StageEvent, { type: 'say' }> & { owner: StageOutputOwner }): void {
+  if (!outputEpoch || event.owner.epoch !== outputEpoch) return;
+  revokeOwned();
+  audio?.pause();
+  const pending: PendingOwned = {
+    owner: event.owner, id: event.id, version: connectionVersion,
+    started: false, revoked: false, player: null, timer: null,
+  };
+  pendingOwned = pending;
+  const valid = () => !pending.revoked && pending.version === connectionVersion && outputEpoch === pending.owner.epoch;
+  let announced = false;
+  const begin = (durationMs: number) => {
+    if (!valid()) return;
+    update((s) => {
+      const next = { ...s, line: { id: event.id, text: event.text, mood: event.mood, startedAt: Date.now(), durationMs, timeline: event.timeline, speaker: event.speaker } };
+      if (announced) return next;
+      announced = true;
+      return term(next, event.speaker ? 'guest' : 'say', `${event.speaker ? `${event.speaker}：` : ''}${MOOD_TEXT[event.mood] ? `（${MOOD_TEXT[event.mood]}）` : ''}${short(event.text, 26)}`);
+    });
+  };
+  const fallback = () => {
+    if (!valid()) return;
+    begin(event.estimateMs);
+    pending.timer = setTimeout(() => {
+      if (valid()) endLine(event.id);
+      if (pendingOwned === pending) pendingOwned = null;
+    }, event.estimateMs);
+  };
+  if (!event.audio || preview) return fallback();
+  const player = new Audio(`data:audio/mpeg;base64,${event.audio}`);
+  pending.player = player;
+  audio = player;
+  audioLine = event.id;
+  player.onloadedmetadata = () => {
+    if (pending.started) begin(Number.isFinite(player.duration) ? player.duration * 1000 : event.estimateMs);
+  };
+  player.onplaying = () => {
+    if (!valid()) return player.pause();
+    pending.started = true;
+    begin(Number.isFinite(player.duration) ? player.duration * 1000 : event.estimateMs);
+  };
+  player.onended = () => {
+    if (pending.started || valid()) endLine(event.id, pending.started && valid());
+    if (pendingOwned === pending) pendingOwned = null;
+  };
+  player.onerror = () => { audioError(event.id); fallback(); };
+  player.play().catch(() => {
+    if (!valid()) return;
+    update((s) => ({ ...s, needsClick: true }));
+    pendingClick = () => { if (valid()) update((s) => ({ ...s, needsClick: false })); };
+    audioError(event.id);
+    fallback();
+  });
 }
 
 function onSay(event: Extract<StageEvent, { type: 'say' }>): void {
+  if (event.owner) return onOwnedSay(event as Extract<StageEvent, { type: 'say' }> & { owner: StageOutputOwner });
   audio?.pause();
   const begin = (durationMs: number) => update((s) => ({ ...s, line: { id: event.id, text: event.text, mood: event.mood, startedAt: Date.now(), durationMs, timeline: event.timeline, speaker: event.speaker } }));
   const fallback = () => {
@@ -261,15 +371,18 @@ function onSay(event: Extract<StageEvent, { type: 'say' }>): void {
   };
   if (!event.audio || preview) return fallback();
   const player = new Audio(`data:audio/mpeg;base64,${event.audio}`);
+  let started = false;
   audio = player;
   audioLine = event.id;
   player.onloadedmetadata = () => begin(Number.isFinite(player.duration) ? player.duration * 1000 : event.estimateMs);
-  player.onended = () => endLine(event.id);
-  player.onerror = fallback;
+  player.onplaying = () => { started = true; };
+  player.onended = () => endLine(event.id, started);
+  player.onerror = () => { audioError(event.id); fallback(); };
   player.play().catch(() => {
     // 普通浏览器标签页没交互过不让出声（OBS 的浏览器源可以）：先按字数走，提示点一下
     update((s) => ({ ...s, needsClick: true }));
     pendingClick = () => update((s) => ({ ...s, needsClick: false }));
+    audioError(event.id);
     fallback();
   });
 }
@@ -365,16 +478,19 @@ function onAirChanged(onAir: boolean): void {
   const s = state;
   if (onAir === s.onAir && !(onAir && (s.phase === 'waiting' || s.phase === 'updating'))) return;
   const catchingUp = Date.now() - helloAt < CATCHUP_MS;
+  if (onAir) localStageInvalidateHandler?.(); // 正式开播：本地试播立即清除投影（T002）
   if (onAir) {
     const fresh = <T extends { at: number }>(list: T[]) => list.filter((item) => item.at > offAirAt);
-    update((x) => term({ ...x, onAir: true, stats: freshStats(), tokens: 0, chats: fresh(x.chats), alerts: fresh(x.alerts) }, 'live', catchingUp ? '舞台连上，正在直播' : '开播'));
+    update((x) => term({ ...x, onAir: true, stats: freshStats(), endingSummary: null, tokens: 0, chats: fresh(x.chats), alerts: fresh(x.alerts) }, 'live', catchingUp ? '舞台连上，正在直播' : '开播'));
     try { sessionStorage.removeItem(UPDATING_KEY); } catch { /* 没存过 */ }
     // 更新完接回来：直接揭开，不再放一遍开场
     if (catchingUp || s.phase === 'updating') setPhase('live');
     else setPhase('opening', { ms: OPENING_MS, next: 'live' });
   } else {
     offAirAt = Date.now();
-    update((x) => term({ ...x, onAir: false }, 'live', '下播'));
+    update((x) => term({ ...x, onAir: false, ...(!catchingUp && s.phase !== 'waiting' && s.phase !== 'updating' ? {
+      endingSummary: { stats: { ...x.stats, supporters: x.stats.supporters.map((supporter) => ({ ...supporter })) }, tokens: x.tokens, endedAt: offAirAt },
+    } : {}) }, 'live', '下播'));
     if (s.phase === 'updating') return; // 更新完刚接上、直播还没续上：接着盖「更新中」，等开播的消息（盖太久会自己换回等待画面）
     if (catchingUp || s.phase === 'waiting') setPhase('waiting');
     else setPhase('ending', { ms: ENDING_MS, next: 'waiting' });
@@ -494,13 +610,26 @@ function handle(event: StageEvent): void {
         location.reload();
         return;
       }
+      outputEpoch = event.outputEpoch ?? null;
+      watcherId = event.watcherId ?? '';
       pageBuild ??= event.build;
       helloAt = Date.now();
-      update((s) => ({ ...s, connected: true, character: event.character, template: event.template }));
+      update((s) => ({ ...s, connected: true, character: event.character, template: event.template, design: event.design ?? null }));
       if (demo && !demoStarted) startDemo(event.character.name);
       return;
+    case 'stage-design':
+      // 主人保存了舞台设计：只更新设计字段，字幕、播放节点和 watchers 都不动
+      return update((s) => ({ ...s, design: event.design }));
+    case 'output':
+      revokeOwned();
+      outputEpoch = event.epoch;
+      localStageInvalidateHandler?.();
+      return;
+    case 'invalidate':
+      return revokeOwned(event.owner);
     case 'say':
-      update((s) => term(s, event.speaker ? 'guest' : 'say', `${event.speaker ? `${event.speaker}：` : ''}${MOOD_TEXT[event.mood] ? `（${MOOD_TEXT[event.mood]}）` : ''}${short(event.text, 26)}`));
+      if (event.owner && (!outputEpoch || event.owner.epoch !== outputEpoch)) return;
+      if (!event.owner) update((s) => term(s, event.speaker ? 'guest' : 'say', `${event.speaker ? `${event.speaker}：` : ''}${MOOD_TEXT[event.mood] ? `（${MOOD_TEXT[event.mood]}）` : ''}${short(event.text, 26)}`));
       return onSay(event);
     case 'brain': return onBrain(event);
     case 'tool': return update((s) => term({ ...s, brain: 'thinking', brainDetail: event.doing ?? s.brainDetail }, 'tool', `${event.name}${event.detail ? ` ${event.detail}` : ''}`));
@@ -508,8 +637,10 @@ function handle(event: StageEvent): void {
     case 'focus': return update((s) => ({ ...s, focus: new Set(event.userIds), reply: replyItems(event.userIds), replySeq: s.replySeq + 1 }));
     case 'room':
       roomSeen = true;
+      // Start the new show's statistics before counting this room snapshot.
+      onAirChanged(event.onAir);
       update((s) => ({ ...s, online: event.online, stats: { ...s.stats, peakOnline: Math.max(s.stats.peakOnline, event.online ?? 0) } }));
-      return onAirChanged(event.onAir);
+      return;
     case 'usage':
       return update((s) => {
         const next = { ...s, tokens: event.tokens, model: event.model ?? s.model };
@@ -524,13 +655,28 @@ function handle(event: StageEvent): void {
         return update((s) => term({ ...s, media: { id, title, up, src, from, until, at } }, 'video', `放视频：${short(title, 24)}`));
       }
       return update((s) => (s.media?.id === event.id ? { ...s, media: null } : s));
-    case 'reload': location.reload(); return;
+    case 'reload':
+      if (event.scope !== 'target') {
+        location.reload();
+        return;
+      }
+      recent.length = 0;
+      lastEnterFx = 0;
+      lastReaction = 0;
+      return update((s) => ({
+        ...s,
+        chats: [], alerts: [], focus: new Set(), reply: [], online: undefined,
+        stats: freshStats(), term: [], fx: [], reaction: null,
+      }));
     case 'board': return update((s) => ({ ...s, board: event.text }));
     case 'orders': return update((s) => ({ ...s, orders: event.items }));
     case 'notice': return update((s) => ({ ...s, notice: event.text }));
     case 'game': return update((s) => ({ ...s, game: event.source, ...(event.source ? {} : { gameStatus: null }) }));
     case 'gameStatus': return update((s) => ({ ...s, gameStatus: event.status }));
     case 'note': return update((s) => term(s, event.tag, event.text));
+    case 'local-stage-command':
+      // 本机舞台控制（T002）：只进当前绑定的窗口；设备与试播执行各自处理，正式回执零新增
+      return localStageCommandHandler?.(event);
   }
 }
 
@@ -564,10 +710,81 @@ function startDemo(name: string): void {
   }, CATCHUP_MS);
 }
 
+
+registerDraftNotifier(() => update((s) => ({ ...s })));
+
+// T002：pagehide 关闭当前 SSE（覆盖关闭、跳转与进入 bfcache）；返回缓存页面时按新连接重连，
+// 绑定与设备状态由本机舞台控制模块在各自的 pagehide 里清空（旧凭证不自动恢复权限）。
+if (typeof window !== 'undefined') {
+  addEventListener('pagehide', () => {
+    activeSource?.close();
+    activeSource = null;
+    connectionVersion += 1;
+    outputEpoch = null;
+    watcherId = '';
+    revokeOwned();
+    update((s) => ({ ...s, connected: false }));
+    notifyLocalStageDisconnect(); // pagehide 同步作废在途 attach 与打开凭证（缓存页返回不自动恢复）
+  });
+  addEventListener('pageshow', (event) => {
+    if ((event as PageTransitionEvent).persisted && !activeSource) connect();
+  });
+}
+
+if (preview) {
+  const draftParam = params.get('draft');
+  const originParam = params.get('draftOrigin');
+  if (draftParam === '1' && originParam) {
+    let expectedOrigin = '';
+    try { expectedOrigin = decodeURIComponent(originParam); } catch { expectedOrigin = ''; }
+    if (expectedOrigin) {
+      window.addEventListener('message', (event) => {
+        // 可信嵌入上下文：发送方必须是父窗口，origin 必须与编辑器 iframe URL 声明的控制台源一致
+        if (event.source !== window.parent || event.origin !== expectedOrigin) return;
+        const data = event.data as { type?: unknown; locked?: unknown; draft?: unknown; files?: unknown; target?: unknown } | null;
+        if (!data) return;
+        // 编辑目标切换（布置控件 ↔ 调整主画布）：控件和主画布的指针交互面随之切换
+        if (data.type === 'dsh-stage-edit-target') {
+          if (data.target === 'widgets' || data.target === 'main') setDesignEditTarget(data.target);
+          return;
+        }
+        // 保存提交期间的编辑锁：指针和键盘编辑都停（含进行中的拖拽），失败解锁保留草稿
+        if (data.type === 'dsh-stage-draft-lock') {
+          if (typeof data.locked === 'boolean') setDesignLocked(data.locked);
+          return;
+        }
+        if (data.type !== 'dsh-stage-preview-draft') return;
+        // 每条草稿都重申编辑锁（专门的锁消息若撞上重载丢失，这里补上）；null：恢复已保存/退出编辑
+        if (typeof data.locked === 'boolean') setDesignLocked(data.locked);
+        if (data.draft === null) { clearPreviewDraft(); return; }
+        const validated = parseStagePreviewDraft(data.draft);
+        if (!validated) return;
+        const files = data.files as Record<string, unknown> | undefined;
+        if (!files || typeof files !== 'object' || Object.keys(files).length !== validated.localIds.length) return;
+        for (const id of validated.localIds) {
+          const file = files[id];
+          if (!(file instanceof File)) return;
+          const slot = ASSET_SLOTS.find((s) => validated.draft.assets[s]?.id === id)!;
+          const type = validated.draft.assets[slot]!.type;
+          if (file.size === 0 || file.size > assetLimitOf(type)) return;
+        }
+        applyPreviewDraft(validated.draft, files as Record<string, File>);
+      });
+    }
+  }
+}
+
 export function connect(): void {
   if (state.phase === 'updating') setPhase('updating', { ms: UPDATING_MAX_MS, next: 'waiting' });
-  const source = new EventSource(`/events?token=${encodeURIComponent(token)}${preview ? '&preview=1' : ''}`);
+  connectionVersion++;
+  outputEpoch = null;
+  watcherId = '';
+  revokeOwned();
+  activeSource?.close();
+  const source = new EventSource(`/events?token=${encodeURIComponent(token)}&outputProtocol=${OWNED_OUTPUT_PROTOCOL}${preview ? '&preview=1' : ''}`);
+  activeSource = source;
   source.onmessage = (message) => {
+    if (source !== activeSource) return;
     try {
       handle(JSON.parse(message.data) as StageEvent);
     } catch {
@@ -575,7 +792,13 @@ export function connect(): void {
     }
   };
   source.onerror = () => {
+    if (source !== activeSource) return;
+    connectionVersion++;
+    outputEpoch = null;
+    watcherId = '';
+    revokeOwned();
     update((s) => ({ ...s, connected: false }));
+    notifyLocalStageDisconnect(); // 连接失效同步作废在途 attach 与打开凭证（不依赖 React 观察 connected）
     // 直播中断线（插件在重启、在更新）：过一会儿还没接上就盖「更新中」
     if (!state.onAir || preview || updatingTimer) return;
     updatingTimer = setTimeout(() => {
@@ -583,5 +806,7 @@ export function connect(): void {
       if (!state.connected && state.onAir) startUpdating();
     }, UPDATING_AFTER_MS);
   };
-  source.onopen = () => update((s) => ({ ...s, connected: true }));
+  source.onopen = () => {
+    if (source === activeSource) update((s) => ({ ...s, connected: true }));
+  };
 }

@@ -5,9 +5,19 @@
  * 连接：GET /events?token=…（SSE，每条 data 是一个 StageEvent）。舞台念完一句回执 POST /said?id=…&token=…。
  * 放视频：视频从 GET <src>&token=… 取（舞台服务器转发）；开始放、放完、放不出来回执
  * POST /media?id=…&state=playing|ended|error&at=<秒>&token=…。
+ * 主人上传的舞台素材从 GET /stage-design-assets/<id>&token=… 取（见 shared/stageDesign.ts）。
  */
 
+import type { LocalStageAction } from '../shared/localStage';
+import type { StageDesignSnapshot } from '../shared/stageDesign';
+
 export const STAGE_PROTOCOL = 1;
+export const OWNED_OUTPUT_PROTOCOL = 'owned-live-v1';
+
+export interface StageOutputOwner {
+  epoch: string;
+  turn: string;
+}
 
 /** 角色包清单（assets/characters/<id>/character.json） */
 export interface CharacterManifest {
@@ -53,6 +63,39 @@ export interface CharacterManifest {
     moods?: Record<string, string>;
   };
   /**
+   * 分层骨骼动画（可选）：分层立绘 + 关键帧动作，头盔、肩甲、大小臂各自运动，
+   * 按说话/事件切换。字段缺省的旧角色包（clips / image）行为完全不变；
+   * 新包带 puppet 字段时优先用它，资产加载失败回退 clips 渲染器（fallback 基线）。
+   */
+  puppet?: {
+    version: number;
+    /** 舞台上角色框的宽高比（和 clips.size 一样决定 ls-character 的形状） */
+    size: [number, number];
+    /** 分层定义（相对角色包目录） */
+    rig: string;
+    /** 动作名 → 动作文件（相对角色包目录） */
+    motions: Record<string, string>;
+    /** 说话动作按这句时长挑：短句 short，长句（≥ longMs）long */
+    talk: { short: string; long: string; longMs: number };
+    /** 开口引入（被叫抬头直视，一次性）；说完收势（一次性） */
+    intro?: string;
+    settle?: string;
+    /** 没在说话时的待机动作（值勤循环） */
+    idle: string;
+    /**
+     * 反应表情名 → 动作名：character.reactions 给出的表情名（如 follow→nod 的 nod）
+     * 在这里换成本渲染器的动作名；不写则把表情名直接当动作名找。
+     * 舞台只在她没说话时发反应，所以这些动作天然不打断说话。
+     */
+    reactions?: Record<string, string>;
+    /**
+     * 等待画面的活值勤摆位（可选，画布像素）：cx 水平中心、footY 靴底、height 目标身高。
+     * 角色包带 art['waiting-clean'] 干净背景时，等待画面（没上传封面）用它摆放值勤循环，
+     * 静态合成图退为兜底；不配则等待画面维持静态图行为。
+     */
+    waiting?: { cx: number; footY: number; height: number };
+  };
+  /**
    * 她对直播间里的事做什么反应（可选）：事件名（见 triggers.ts）→ 表情名（clips.moods 或 image.moods 里的）。
    * 她没在说话的时候，礼物、上舰这些事一来先做个表情，再开口道谢。例：{ "gift.huge": "laugh", "membership": "shocked" }
    */
@@ -82,6 +125,16 @@ export interface TemplateManifest {
    * 画布上还会加 ls-mode-<布局名> 这个 class，模板的 style.css 可以跟着换样式
    */
   layouts?: { video?: LayoutPlacement[]; game?: LayoutPlacement[] };
+}
+
+/** character 槽按角色覆盖的默认摆位：不同角色的画框高宽比不同，小窗角落位跟着各算各的 */
+export interface LayoutCharacterOverride {
+  x?: number;
+  y?: number;
+  /** 槽宽（画布像素） */
+  w?: number;
+  /** 整体缩放（以左上角为原点） */
+  scale?: number;
 }
 
 /** 布局里的一个挂件：按 type 对上平时布局里的同一个挂件（同类型有几个时按出现顺序） */
@@ -133,6 +186,8 @@ export interface GameStatus {
 }
 
 export interface WidgetPlacement {
+  /** 当前角色的默认几何覆盖，用户保存的摆位仍优先。 */
+  characters?: Record<string, LayoutCharacterOverride>;
   type: WidgetType;
   /** 画布坐标（像素） */
   x: number;
@@ -153,24 +208,29 @@ export interface StageUser {
   admin?: boolean;
 }
 
-export type StageLiveEvent =
+export type StageLiveEvent = (
   | { kind: 'chat'; id: string; user: StageUser; text: string; sticker?: string }
   | { kind: 'gift'; id: string; user: StageUser; gift: string; count: number; yuan: number }
   | { kind: 'superchat'; id: string; user: StageUser; text: string; yuan: number }
   | { kind: 'membership'; id: string; user: StageUser; level: string; count: number }
-  | { kind: 'enter' | 'follow'; id: string; user: StageUser };
+  | { kind: 'enter' | 'follow'; id: string; user: StageUser }
+) & { platform?: 'bilibili' | 'douyin'; valueKnown?: boolean };
 
 /** 大脑现在在干什么：舞台上「正在想…」的提示用 */
 export type BrainState = 'off' | 'listening' | 'thinking' | 'speaking' | 'away';
 
 export type StageEvent =
-  /** build：舞台页代码的版本（插件更新后变）；连上时先发 */
-  | { v: 1; type: 'hello'; character: CharacterManifest; template: TemplateManifest; build?: string; at: number }
+  /** build：舞台页代码的版本（插件更新后变）；连上时先发。design：主人保存的舞台设计（REQ-023），没有配置时省略 */
+  | { v: 1; type: 'hello'; character: CharacterManifest; template: TemplateManifest; design?: StageDesignSnapshot; build?: string; outputEpoch?: string | null; watcherId?: string; at: number }
+  /** 舞台设计保存了：舞台页就地更新（不重载、不动播放）；完整快照按 revision 对齐 */
+  | { v: 1; type: 'stage-design'; design: StageDesignSnapshot; at: number }
   /**
    * 她说一句话。timeline：逐字时间（音频里的毫秒 → 亮到第几个字），字幕按实际播放位置走；
    * 没有时（没语音、旧版身体）按 estimateMs 匀速走
    */
-  | { v: 1; type: 'say'; id: string; text: string; mood: string; audio: string | null; estimateMs: number; timeline?: Array<{ chars: number; atMs: number }>; speaker?: string; at: number }
+  | { v: 1; type: 'say'; id: string; text: string; mood: string; audio: string | null; estimateMs: number; timeline?: Array<{ chars: number; atMs: number }>; speaker?: string; owner?: StageOutputOwner; at: number }
+  | { v: 1; type: 'invalidate'; owner: StageOutputOwner; at: number }
+  | { v: 1; type: 'output'; epoch: string | null; at: number }
   | { v: 1; type: 'brain'; state: BrainState; detail?: string; at: number }
   /** 她调用了一个工具（终端里记一行「调用 工具名 对象」）；doing：提示符上显示她在干什么 */
   | { v: 1; type: 'tool'; name: string; detail: string; doing?: string; at: number }
@@ -199,4 +259,9 @@ export type StageEvent =
   /** 游戏画面上那一行「她在干嘛」（身体在做的事、血量、白天黑夜）；null：没在玩 */
   | { v: 1; type: 'gameStatus'; status: GameStatus | null; at: number }
   /** 模板或角色换了：舞台重新加载 */
-  | { v: 1; type: 'reload'; at: number };
+  | { v: 1; type: 'reload'; scope?: 'target'; at: number }
+  /**
+   * 本机舞台控制命令（REQ-023 / FEAT-020-T002，可选 v1 事件）：宿主只发给当前绑定的可控窗口，
+   * 按序递增；不进 Stage.latest，旧客户端在 store 里跳过（不认识的事件被忽略）。
+   */
+  | { v: 1; type: 'local-stage-command'; bindingId: string; seq: number; action: LocalStageAction; at: number };

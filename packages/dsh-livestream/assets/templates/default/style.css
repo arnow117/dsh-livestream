@@ -75,7 +75,9 @@
 /* 字幕盖在角色腿前面；尾巴朝上指向她 */
 .ls-template-default .ls-slot-subtitle { z-index: 5; --ls-tail-x: 50%; }
 .ls-template-default .ls-slot-alerts { z-index: 6; }
-.ls-template-default .ls-slot-terminal { z-index: 4; }
+/* 终端在角色（z 3）之下、媒体画面（z 2）之上：视频/游戏布局里终端和角色右下角摆位相交，
+   不能盖住她；和聊天卡片/告示板（无层级）的相对关系不变 */
+.ls-template-default .ls-slot-terminal { z-index: 2; }
 /* 放视频时终端挪到视频下面、和字幕同一个位置：她不说话时露出终端（在想、在放什么、用了多少 token），说话时字幕盖在上面。
    那里放不下敲电脑的小人（会戳到视频上），藏起来 */
 .ls-template-default.ls-mode-video .ls-term-art { display: none; }

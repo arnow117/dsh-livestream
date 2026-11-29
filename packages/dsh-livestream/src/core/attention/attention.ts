@@ -24,7 +24,7 @@ import type {
 } from '../live';
 import { sanitizeChat } from '../safety';
 import { chatFeatures, type ChatFeatures } from './features';
-import type { ChatPick, RoomHeat, Topic, TopicBody } from './topics';
+import { registerPickComposition, type ChatPick, type RoomHeat, type Topic, type TopicBody } from './topics';
 
 /** 可调参数集中在这里 */
 /** 主人定的节奏（控制台「节奏」里填的；没填的项不出现，按热度自动） */
@@ -390,7 +390,9 @@ export class LiveAttention {
           // 这个人还没回的话全部按顺序合成一句交给她（她说话的十几秒里他可能又发了好几条，一条都不能丢）
           const mine = this.chats.filter((o) => o.uid === c.uid).sort((a, b) => a.at - b.at);
           const text = mine.map((o) => o.text).join(' ');
-          picks.push({ event: c.event, text, tags: [...new Set(mine.flatMap((o) => o.tags))], score });
+          const pick: ChatPick = { event: c.event, text, tags: [...new Set(mine.flatMap((o) => o.tags))], score };
+          registerPickComposition(pick, mine.map((o) => o.event));
+          picks.push(pick);
         }
         for (const uid of taken) {
           this.remember(uid, now).answeredAt = now;
@@ -435,7 +437,7 @@ export class LiveAttention {
 
   private giftsCandidate(heat: RoomHeat, now: number): { priority: number; build: () => TopicBody } | null {
     // 免费礼物只在冷清的时候谢
-    const ready = [...this.smallGifts.values()].filter((g) => this.settled(g, now) && (g.valueYuan > 0 || heat === 'quiet'));
+    const ready = [...this.smallGifts.values()].filter((g) => this.settled(g, now) && (g.valueKnown === false || g.valueYuan > 0 || heat === 'quiet'));
     if (!ready.length) return null;
     if (now - (this.lastSaid.gifts ?? -Infinity) < (this.owner.thanksGapMs ?? TUNING.giftsIntervalMs[heat])) return null;
     const oldest = Math.min(...ready.map((g) => g.ts));

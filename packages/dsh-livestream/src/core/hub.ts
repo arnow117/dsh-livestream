@@ -20,6 +20,8 @@ import type {
   LiveUpdate,
 } from './live';
 import { createLiveSource, type LiveSource } from './platforms';
+import { DOUYIN_CACHE_LIMIT, DOUYIN_CACHE_TTL_MS, DouyinLiveSource } from './platforms/douyin/douyinSource';
+import { readSourceIngress, type SourceIngress } from '../publicChat/sourceIngress';
 
 const RECENT_LIMIT = 300;
 const SEEN_LIMIT = 4000;
@@ -32,6 +34,8 @@ const AMBIENT_PER_FLUSH = 5;
 const AMBIENT_KINDS: ReadonlySet<LiveEventKind> = new Set(['enter', 'like']);
 
 export type LiveEventListener = (event: LiveEvent, isUpdate: boolean) => void;
+/** 连接状态订阅（FEAT-DSH-004）：同步回调，携带来源报告的新状态与原状态。 */
+export type LiveStateListener = (state: LiveConnectionState, previous: LiveConnectionState) => void;
 
 export class LiveHub {
   private source: LiveSource | null = null;
@@ -46,15 +50,55 @@ export class LiveHub {
   private recent: LiveEvent[] = [];
   private seen = new Set<string>();
   private seenOrder: string[] = [];
-  private gifts = new Map<string, LiveGiftEvent>();
+  private gifts = new Map<string, { event: LiveGiftEvent; observedAt: number }>();
   private timestamps = new Map<LiveEventKind, number[]>();
 
   private listeners = new Set<LiveEventListener>();
+  /** 连接状态订阅者：真实 source 状态回调/disconnect 的同一同步段内通知（机器人授权撤销依赖它） */
+  private stateListeners = new Set<LiveStateListener>();
+  private sourceListeners = new Set<(event: LiveEvent, ingress: Readonly<SourceIngress>) => void>();
+  private inputListeners = new Set<(state: LiveConnectionState, previous: LiveConnectionState) => void>();
   private updateSink: ((update: LiveUpdate) => void) | null = null;
   private pending: LiveEvent[] = [];
   private flushTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly makeSource: (config: LiveConnection) => LiveSource = createLiveSource) {}
+
+  /** 订阅连接状态（FEAT-DSH-004 元数据通道）：状态离开 connected 时在同一同步段收到通知。 */
+  onStateChange(listener: LiveStateListener): () => void {
+    this.stateListeners.add(listener);
+    return () => this.stateListeners.delete(listener);
+  }
+
+  /** 抖音原事件在 Hub 礼物聚合前送往输出接线；普通 ingest 不调用。 */
+  onDouyinSourceEvent(listener: (event: LiveEvent, ingress: Readonly<SourceIngress>) => void): () => void {
+    this.sourceListeners.add(listener);
+    return () => this.sourceListeners.delete(listener);
+  }
+
+  /** 输出侧同时观察连接建立与失效，不改变机器人原有状态通知。 */
+  onOutputInputState(listener: (state: LiveConnectionState, previous: LiveConnectionState) => void): () => void {
+    this.inputListeners.add(listener);
+    return () => this.inputListeners.delete(listener);
+  }
+
+  private notifyOutputInputState(state: LiveConnectionState, previous: LiveConnectionState): void {
+    if (state === previous) return;
+    for (const listener of this.inputListeners) {
+      try { listener(state, previous); } catch (error) { console.error('[LiveHub] 公屏连接消费者出错：', error); }
+    }
+  }
+
+  /** 连接离开 connected（源回调或主动断开）时同步通知订阅者；consumer 错误不破坏状态流转。 */
+  private notifyStateLost(state: LiveConnectionState, previous: LiveConnectionState): void {
+    for (const listener of this.stateListeners) {
+      try {
+        listener(state, previous);
+      } catch (err) {
+        console.error('[LiveHub] 连接状态订阅者出错：', err);
+      }
+    }
+  }
 
   get isConnected(): boolean {
     return this.state === 'connected';
@@ -69,11 +113,14 @@ export class LiveHub {
     const same = this.source && this.config
       && this.config.platform === config.platform
       && this.config.roomId === config.roomId
-      && this.config.cookie === config.cookie;
+      && (this.config.platform === 'bilibili' && config.platform === 'bilibili'
+        ? this.config.cookie === config.cookie
+        : this.config.platform === 'douyin' && config.platform === 'douyin'
+          && this.config.bridgeUrl === config.bridgeUrl);
     if (same) return this.status();
 
     this.disconnect();
-    this.config = { platform: config.platform, roomId: config.roomId, cookie: config.cookie };
+    this.config = { ...config };
     this.room = { platform: config.platform, roomId: config.roomId };
     this.stats = {};
     this.recent = [];
@@ -86,7 +133,17 @@ export class LiveHub {
     const source = this.makeSource(config);
     this.source = source;
     source.start({
-      event: (event) => this.source === source && this.ingest(event),
+      event: (event) => {
+        if (this.source !== source) return;
+        const ingress = source instanceof DouyinLiveSource ? readSourceIngress(event) : null;
+        if (ingress && this.state === 'connected' && this.config?.platform === 'douyin'
+          && ingress.roomId === this.config.roomId) {
+          for (const listener of this.sourceListeners) {
+            try { listener(event, ingress); } catch (error) { console.error('[LiveHub] 公屏来源消费者出错：', error); }
+          }
+        }
+        this.ingest(event);
+      },
       stats: (stats) => {
         if (this.source !== source) return;
         this.stats = { ...this.stats, ...stats };
@@ -99,7 +156,12 @@ export class LiveHub {
       },
       state: (state, detail) => {
         if (this.source !== source) return;
+        const previous = this.state;
         this.state = state;
+        this.notifyOutputInputState(state, previous);
+        // FEAT-DSH-004：连接离开 connected 的真失效在真实 source 回调的同一同步段通知，
+        // 不等轮询；快速重连也不会恢复已撤销的授权（撤销是粘性的）。
+        if (previous === 'connected' && state !== 'connected') this.notifyStateLost(state, previous);
         if (detail?.loggedIn !== undefined) this.loggedIn = detail.loggedIn;
         if (state === 'connected') {
           this.connectedAt ??= Date.now();
@@ -116,11 +178,24 @@ export class LiveHub {
   disconnect(): LiveStatus {
     const source = this.source;
     this.source = null;
-    source?.stop();
+    const previous = this.state;
     this.config = null;
     this.state = 'idle';
+    this.notifyOutputInputState('idle', previous);
+    // 主动断开同样在同步段通知（与 source 回调同一语义，不产生第二种含义）
+    if (previous === 'connected') this.notifyStateLost('idle', previous);
+    source?.stop();
     this.connectedAt = undefined;
     this.loggedIn = false;
+    this.room = undefined;
+    this.stats = {};
+    this.lastError = undefined;
+    this.recent = [];
+    this.seen.clear();
+    this.seenOrder = [];
+    this.gifts.clear();
+    this.timestamps.clear();
+    this.pending = [];
     this.scheduleFlush();
     return this.status();
   }
@@ -157,22 +232,31 @@ export class LiveHub {
     this.updateSink = sink;
   }
 
-  /** 平台事件入口；测试和调试注入也走这里 */
+  /**
+   * 平台事件入口：普通平台回调、重连补发与受控离线注入（模拟观众/确定性测试）都走这里；
+   * 事件照常进入直播整理管线，直播自身行为不变。
+   */
   ingest(event: LiveEvent, now = Date.now()): void {
     let isUpdate = false;
     let out: LiveEvent = event;
 
     if (event.kind === 'gift') {
-      const prev = this.gifts.get(event.id);
-      if (prev && now - prev.ts <= GIFT_COMBO_MS) {
+      const previous = this.gifts.get(event.id);
+      const prev = previous?.event;
+      const comboWindow = event.platform === 'douyin' ? DOUYIN_CACHE_TTL_MS : GIFT_COMBO_MS;
+      const previousAt = event.platform === 'douyin' ? previous?.observedAt : prev?.ts;
+      if (prev && previousAt !== undefined && now - previousAt <= comboWindow) {
         prev.count += event.count;
         prev.valueYuan = Math.round((prev.valueYuan + event.valueYuan) * 1000) / 1000;
         prev.ts = event.ts;
         out = prev;
         isUpdate = true;
+        this.gifts.delete(event.id);
+        this.gifts.set(event.id, { event: prev, observedAt: now });
       } else {
         out = { ...event, id: prev ? `${event.id}:${now}` : event.id };
-        this.gifts.set(event.id, out as LiveGiftEvent);
+        this.gifts.delete(event.id);
+        this.gifts.set(event.id, { event: out as LiveGiftEvent, observedAt: now });
       }
       this.pruneGifts(now);
     } else {
@@ -212,9 +296,13 @@ export class LiveHub {
   }
 
   private pruneGifts(now: number): void {
-    for (const [id, gift] of this.gifts) {
-      if (now - gift.ts > GIFT_COMBO_MS) this.gifts.delete(id);
+    for (const [id, entry] of this.gifts) {
+      const gift = entry.event;
+      const comboWindow = gift.platform === 'douyin' ? DOUYIN_CACHE_TTL_MS : GIFT_COMBO_MS;
+      const observedAt = gift.platform === 'douyin' ? entry.observedAt : gift.ts;
+      if (now - observedAt > comboWindow) this.gifts.delete(id);
     }
+    while (this.gifts.size > DOUYIN_CACHE_LIMIT) this.gifts.delete(this.gifts.keys().next().value!);
   }
 
   private scheduleFlush(): void {
