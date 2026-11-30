@@ -160,11 +160,11 @@ export class BiliVideos {
    * 一次一个：她同时调好几个工具时也排着队发。都带 Cookie：不要登录的接口不带 Cookie 时
    * 会随机被风控 412（实测 recArchivesByKeywords 同样的请求时好时坏，带上就一直正常）
    */
-  private get<T>(url: string, scope?: BiliRequestScope): Promise<{ code: number; message?: string; data?: T } | null> {
+  private get<T>(url: string, scope?: BiliRequestScope, session?: BiliSession): Promise<{ code: number; message?: string; data?: T } | null> {
     const run = async () => {
       try {
         checkBiliScope(scope);
-        const headers = { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Cookie: (await this.auth(scope)).cookie };
+        const headers = { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Cookie: (session ?? await this.auth(scope)).cookie };
         checkBiliScope(scope);
         const { response: res } = await fetchBiliTarget(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) }, biliApiHost('api.bilibili.com'), { scope });
         if (!res.ok) return null;
@@ -178,10 +178,10 @@ export class BiliVideos {
     return turn;
   }
 
-  private async signed(base: string, params: Record<string, string | number>, scope?: BiliRequestScope): Promise<string> {
+  private async signedGet<T>(base: string, params: Record<string, string | number>, scope?: BiliRequestScope) {
     const session = await this.auth(scope);
     checkBiliScope(scope);
-    return `${base}?${signWbi(params, session.mixinKey)}`;
+    return this.get<T>(`${base}?${signWbi(params, session.mixinKey)}`, scope, session);
   }
 
   async loggedIn(): Promise<boolean> {
@@ -200,7 +200,7 @@ export class BiliVideos {
         scope,
         stopAt: (target) => {
           const parsed = new URL(target);
-          return (parsed.hostname === 'www.bilibili.com' || parsed.hostname === 'bilibili.com') && /^\/video\/BV[0-9A-Za-z]{10}\/?$/.test(parsed.pathname);
+          return (parsed.hostname === 'www.bilibili.com' || parsed.hostname === 'bilibili.com') && /^\/video\/(?:BV[0-9A-Za-z]{10}|[aA][vV]\d{1,20})\/?$/.test(parsed.pathname);
         },
       });
       return parseVideoRef(url);
@@ -213,9 +213,9 @@ export class BiliVideos {
     const page = Math.max(1, Math.floor(options.page ?? 1));
     try {
       if (options.up?.trim()) return await this.searchUp(query, options.up.trim(), page, scope);
-      const body = await this.get<{ result?: any[] }>(await this.signed('https://api.bilibili.com/x/web-interface/wbi/search/type', {
+      const body = await this.signedGet<{ result?: any[] }>('https://api.bilibili.com/x/web-interface/wbi/search/type', {
         search_type: 'video', keyword: query, page, order: ORDER[options.order ?? 'relevance'],
-      }, scope), scope);
+      }, scope);
       if (body?.code !== 0) return null;
       const hits = (body.data?.result ?? []).filter((v) => v?.bvid).slice(0, HITS).map((v): VideoHit => ({
         bvid: v.bvid,
@@ -239,7 +239,7 @@ export class BiliVideos {
     let name = mid ? `UID ${mid}` : up;
     let others: Array<{ mid: string; name: string }> = [];
     if (!mid) {
-      const users = await this.get<{ result?: any[] }>(await this.signed('https://api.bilibili.com/x/web-interface/wbi/search/type', { search_type: 'bili_user', keyword: up }, scope), scope);
+      const users = await this.signedGet<{ result?: any[] }>('https://api.bilibili.com/x/web-interface/wbi/search/type', { search_type: 'bili_user', keyword: up }, scope);
       if (users?.code !== 0) return null;
       const found = (users.data?.result ?? []).map((u) => ({ mid: String(u.mid), name: clean(u.uname, 30) })).filter((u) => u.mid);
       if (!found.length) return { hits: [], upMissing: true };
@@ -288,8 +288,7 @@ export class BiliVideos {
 
   /** 这一 P 的字幕：人做的中文 > AI 识别的原声 > 别的；没有返回 null */
   async subtitles(bvid: string, cid: number): Promise<Subtitles | null> {
-    const body = await this.get<{ subtitle?: { subtitles?: Array<{ lan?: string; lan_doc?: string; ai_type?: number; subtitle_url?: string }> } }>(
-      await this.signed('https://api.bilibili.com/x/player/wbi/v2', { bvid, cid }));
+    const body = await this.signedGet<{ subtitle?: { subtitles?: Array<{ lan?: string; lan_doc?: string; ai_type?: number; subtitle_url?: string }> } }>('https://api.bilibili.com/x/player/wbi/v2', { bvid, cid });
     const list = (body?.code === 0 ? body.data?.subtitle?.subtitles ?? [] : []).filter((s) => s.subtitle_url);
     const isAi = (s: { lan?: string }) => String(s.lan).startsWith('ai-');
     const pick = list.find((s) => !isAi(s) && /^zh/.test(String(s.lan)))
@@ -314,9 +313,9 @@ export class BiliVideos {
   /** 一个完整 MP4 的地址（html5 播放器用的那种，最高 720p） */
   async playUrl(bvid: string, cid: number, scope?: BiliRequestScope): Promise<string | null> {
     try {
-      const body = await this.get<{ durl?: Array<{ url?: string; backup_url?: string[] | null }> }>(await this.signed('https://api.bilibili.com/x/player/wbi/playurl', {
+      const body = await this.signedGet<{ durl?: Array<{ url?: string; backup_url?: string[] | null }> }>('https://api.bilibili.com/x/player/wbi/playurl', {
         bvid, cid, qn: 64, fnval: 1, platform: 'html5', high_quality: 1,
-      }, scope), scope);
+      }, scope);
       const d = body?.code === 0 ? body.data?.durl?.[0] : undefined;
       // 有的视频 B 站给了地址、CDN 上却没有网页版文件（404，2026-10 实测）：先探一下，主地址不通试备用的
       for (const url of [d?.url, ...(d?.backup_url ?? [])].filter((u): u is string => !!u)) {
@@ -367,9 +366,9 @@ export class BiliVideos {
 
   /** 只有声音的地址（DASH 里码率最低的那条，听写够用、读得快）和读它要带的请求头 */
   async audioUrl(bvid: string, cid: number): Promise<{ url: string; headers: string } | null> {
-    const body = await this.get<{ dash?: { audio?: Array<{ bandwidth?: number; baseUrl?: string; base_url?: string }> } }>(await this.signed('https://api.bilibili.com/x/player/wbi/playurl', {
+    const body = await this.signedGet<{ dash?: { audio?: Array<{ bandwidth?: number; baseUrl?: string; base_url?: string }> } }>('https://api.bilibili.com/x/player/wbi/playurl', {
       bvid, cid, fnval: 16, fourk: 0,
-    }));
+    });
     const audio = (body?.code === 0 ? body.data?.dash?.audio ?? [] : []).filter((a) => a.baseUrl || a.base_url);
     audio.sort((a, b) => (a.bandwidth ?? 0) - (b.bandwidth ?? 0));
     const url = audio[0]?.baseUrl ?? audio[0]?.base_url ?? (await this.playUrl(bvid, cid));
