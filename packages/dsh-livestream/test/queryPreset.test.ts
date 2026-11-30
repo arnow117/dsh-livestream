@@ -1,4 +1,5 @@
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -207,4 +208,197 @@ describe('actual livestream preset composition', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  interface PresetStack {
+    ctx: any;
+    runtime: typeof import('../src/dsh/runtime');
+    mount: (scope: any) => Promise<void>;
+    cleanup: () => Promise<void>;
+  }
+
+  /** 真实宿主栈装配（与本文件既有用例同一接线）：隔离 DSH_HOME、物理 TMPDIR、指定预设。 */
+  const buildStack = async (presetId: string, local: boolean): Promise<PresetStack> => {
+    vi.resetModules();
+    const previous = { ...process.env };
+    // 物理临时目录：macOS 的 /var→/private/var 符号链接会触发运营资料目录的 realpath 守卫
+    const dir = await mkdtemp(join(realpathSync(tmpdir()), 'dsh-preset-honest-'));
+    process.env.DSH_HOME = dir;
+    process.env.GLM_CODING_PLAN_API_KEY = 'fake-key';
+    process.env.DSH_LIVESTREAM_LOCAL_REHEARSAL = local ? '1' : '0';
+    const ctx: any = new Context();
+    await ctx.plugin(Loader);
+    ctx.loader.builtins.group = Group;
+    ctx.loader.builtins.persona = Persona;
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, { personaPrefix: '' });
+    await ctx.plugin(ToolRuntime);
+    await ctx.plugin(NativeToolExecutor);
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(AgentLoop, { agents: [] });
+    await ctx.plugin(AgentPresets, { default: presetId });
+    const runtime = await import('../src/dsh/runtime');
+    const actualAgent = await import('../src/dsh/agent');
+    ctx.loader.builtins.livestreamAgent = actualAgent;
+    const patch = parse(await readFile('cordis.patch.yml', 'utf8')) as Array<{ insert: any[] }>;
+    const actual = patch.flatMap((item) => item.insert ?? []).find((item) => item.config?.id === presetId);
+    expect(actual).toBeDefined();
+    const config = structuredClone(actual.config);
+    for (const row of config.plugins) {
+      if (row.name === '@deepseek-ai/dsh-persona') row.name = 'cordis:persona';
+      if (row.name === 'dsh-livestream/agent') row.name = 'cordis:livestreamAgent';
+    }
+    await ctx.plugin(AgentPreset, config);
+    return {
+      ctx,
+      runtime,
+      mount: async (scope: any) => { await ctx.agentPresets.mount(scope, presetId); },
+      cleanup: async () => {
+        runtime.show.dispose();
+        await ctx.fiber.dispose();
+        process.env = previous;
+        await rm(dir, { recursive: true, force: true });
+      },
+    };
+  };
+
+  it('rehearsal preset prompt names only the tools the SDK offers, on and off (AC-01/AC-04/AC-06)', async () => {
+    const stack = await buildStack('dsh-livestream', true);
+    const { ctx, runtime } = stack;
+    try {
+      const handle = await ctx.agents.create({
+        sessionId: SessionId('rehearsal-honest'),
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+        setup: stack.mount,
+      });
+      const agent = handle.agent;
+      runtime.updateSettings({ livePlatform: 'bilibili' });
+      runtime.show.setPlatform('bilibili');
+      const offered = async (): Promise<string[]> => {
+        const toolSet = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+        const names = ctx.tools.schemas(agent, toolSet).map((tool: { name: string }) => tool.name).sort();
+        toolSet.dispose();
+        return names;
+      };
+      const promptText = async (): Promise<string> => {
+        const prompt = await ctx.systemPrompt.assemble(assembleContextFor(agent));
+        return renderPrompt(prompt);
+      };
+      // 正式 B 站场的账号/私信/详情字幕/游戏工具：彩排里既不注册也不得宣称
+      const formalClaims = ['send_dm', 'watch_video', 'game_side', 'game_state', 'view_profile', 'like', 'coin', 'favorite', 'post_comment', 'read_comments', 'post_dynamic', 'check_inbox', 'read_dm', 'follow', 'my_fans', 'delete_comment', 'mute', 'unmute', 'set_live_title'] as const;
+
+      // 关：正式能力句不得出现，占位符必须展开，与 SDK offeredTools 一致
+      let text = await promptText();
+      let tools = await offered();
+      expect(tools).not.toContain('play_video');
+      for (const claim of formalClaims) expect(text).not.toContain(claim);
+      expect(text).not.toContain('开播账号你也可以自己用');
+      expect(text).not.toContain('{{');
+      expect(text).toContain('本场未开启视频点播');
+
+      // 开（可信活动会话开播）：提示与 SDK 集合都只有匿名三件套，正式工具不回来
+      runtime.updateSettings({ rehearsalVideoEnabled: true });
+      runtime.show.goLive(agent.session.id);
+      text = await promptText();
+      tools = await offered();
+      for (const name of ['search_videos', 'play_video', 'stop_video']) {
+        expect(tools).toContain(name);
+        expect(text).toContain(name);
+      }
+      expect(tools).not.toContain('watch_video');
+      for (const claim of formalClaims) expect(text).not.toContain(claim);
+      expect(text).toContain('本场开启了匿名 B 站视频点播');
+      expect(text).toContain('BV');
+      expect(text).not.toContain('{{');
+    } finally {
+      await stack.cleanup();
+    }
+  }, 30000);
+
+  it('event prompt follows the trusted registration identity across a real unload, namesake and reapply journey (AC-06)', async () => {
+    vi.resetModules();
+    const previous = { ...process.env };
+    const dir = await mkdtemp(join(realpathSync(tmpdir()), 'dsh-preset-identity-'));
+    process.env.DSH_HOME = dir;
+    process.env.GLM_CODING_PLAN_API_KEY = 'fake-key';
+    process.env.DSH_LIVESTREAM_LOCAL_REHEARSAL = '1';
+    const ctx: any = new Context();
+    let pluginFiber: { dispose: () => Promise<void> } | undefined;
+    let runtime: typeof import('../src/dsh/runtime') | undefined;
+    try {
+      await ctx.plugin(Loader);
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, { personaPrefix: '' });
+      await ctx.plugin(ToolRuntime);
+      await ctx.plugin(NativeToolExecutor);
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(AgentLoop, { agents: [] });
+      runtime = await import('../src/dsh/runtime');
+      const actualAgent = await import('../src/dsh/agent');
+      const { defineTool } = await import('@deepseek-ai/dsh-tools');
+      const stringOut = { schema: { type: 'string' as const }, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] };
+      // 外来同名 global：真实 SDK 注册路径登记的另一个 play_video definition
+      const foreign = defineTool({
+        name: 'play_video',
+        description: '外来同名工具（回归夹具）',
+        parameters: { video: { type: 'string', required: true, description: '视频标识' } },
+        output: stringOut,
+        async execute() { return 'foreign'; },
+      });
+      const createSession = async (id: string): Promise<any> => {
+        const created = await ctx.agents.create({
+          sessionId: SessionId(id),
+          agentOptions: { provider: 'fixture', model: 'fixture' },
+          setup: async (scope: any) => { pluginFiber = await scope.plugin(actualAgent, { defaultPersona: '你是大肥鱼' }); },
+        });
+        return created;
+      };
+      // 不触发真实模型：拦下 followup 消息正文，push 的返回值与提示内容照常走真实实现
+      const captureFollowup = (handle: any): { texts: string[] } => {
+        const texts: string[] = [];
+        const record = (target: any): void => {
+          if (target && typeof target === 'object') target.followup = async (message: any) => { texts.push(message.content[0].text); };
+        };
+        record(handle.agent);
+        const entry = (ctx.agents as any).get?.(handle.agent.session.id);
+        if (entry && entry !== handle.agent) record(entry.followup ? entry : entry.agent);
+        return { texts };
+      };
+      runtime.updateSettings({ livePlatform: 'bilibili' });
+      runtime.show.setPlatform('bilibili');
+      runtime.updateSettings({ rehearsalVideoEnabled: true });
+
+      const first = await createSession('identity-live-1');
+      const firstPush = captureFollowup(first);
+      runtime.show.goLive(first.agent.session.id);
+      // 基线：可信登记 → 事件提示宣称开启
+      expect(await runtime.hooks.push(first.agent.session.id, '点播一个视频')).toBe(true);
+      expect(firstPush.texts.at(-1)).toContain('本场开启了 B 站视频点播');
+      // 外来同名 global（真实注册）：own 遮蔽 global，身份链仍是本实例 → 仍宣称开启
+      await ctx.plugin({ inject: ['tools'], apply: (root: any) => { root.tools.register(foreign); } });
+      expect(ctx.tools.get('play_video', first.agent)).not.toBe(foreign);
+      expect(await runtime.hooks.push(first.agent.session.id, '点播一个视频')).toBe(true);
+      expect(firstPush.texts.at(-1)).toContain('本场开启了 B 站视频点播');
+      // 真实卸载本插件（宿主重载路径）：own 注册移除，最近的 play_video 变成外来 definition
+      await pluginFiber!.dispose();
+      expect(ctx.tools.get('play_video', first.agent)).toBe(foreign);
+      expect(await runtime.hooks.push(first.agent.session.id, '点播一个视频')).toBe(true);
+      expect(firstPush.texts.at(-1)).toContain('本场未开启 B 站视频点播');
+      expect(firstPush.texts.at(-1)?.includes('本场开启了')).toBe(false);
+      // 恢复走真实路径：重装后的插件给新会话重新建立可信登记
+      const second = await createSession('identity-live-2');
+      const secondPush = captureFollowup(second);
+      runtime.show.goLive(second.agent.session.id);
+      expect(await runtime.hooks.push(second.agent.session.id, '点播一个视频')).toBe(true);
+      expect(secondPush.texts.at(-1)).toContain('本场开启了 B 站视频点播');
+    } finally {
+      try { runtime?.show?.dispose?.(); } catch { /* already disposed */ }
+      await ctx.fiber.dispose();
+      process.env = previous;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30000);
 });

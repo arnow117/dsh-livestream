@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "id": "fixed-registration-link-v1",
+  "shareUrl": "https://example.invalid/registration",
+  "prefix": "报名/登记请自愿填写：",
+  "cooldownMs": 60000
+}

@@ -98,6 +98,8 @@ export interface Settings {
   operationsVoiceRevision?: number;
   registrationEnabled?: boolean;
   registrationRevision?: number;
+  /** FEAT-022：本机彩排的匿名 B 站视频点播（默认关；只在未开播或未收尾时改）。 */
+  rehearsalVideoEnabled: boolean;
 }
 
 export interface BlockedViewer {
@@ -221,9 +223,12 @@ function loadSettings(): Settings {
     noticeText: '',
     pace: {},
     blocked: [],
+    rehearsalVideoEnabled: false,
     ...saved,
   };
   if (settings.livePlatform !== 'bilibili' && settings.livePlatform !== 'douyin') settings.livePlatform = 'bilibili';
+  // FEAT-022：缺字段或坏的旧值一律按 false（严格布尔），不做宽松解释
+  settings.rehearsalVideoEnabled = settings.rehearsalVideoEnabled === true;
   settings.publicChat = parsePublicChatSettings(saved.publicChat);
   try {
     settings.douyinRoomId = settings.douyinRoomId ? parseDouyinRoomId(settings.douyinRoomId) : '';
@@ -840,6 +845,12 @@ setInterval(() => {
 
 /** 她搜视频、看视频、在舞台上放视频（开播账号的 Cookie：AI 字幕要登录才给） */
 export const videos = new BiliVideos(cookie);
+
+/**
+ * FEAT-022：本机彩排点播用的匿名 B 站客户端。Cookie 供给恒为空串：不读开播账号凭据、
+ * 不回退到共享登录或浏览器；BiliVideos 自行申请匿名 buvid3 和 WBI key（createBiliSession('')）。
+ */
+export const anonymousVideos = new BiliVideos(async () => '');
 
 /** 视频没字幕时听写（本机的 faster-whisper） */
 export const asr = new Whisper({

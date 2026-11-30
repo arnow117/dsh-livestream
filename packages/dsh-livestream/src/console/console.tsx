@@ -125,7 +125,7 @@ export interface HostState {
   runtime?: { localRehearsal: boolean; ttsBackend: 'macos' | 'yovoice' | 'doubao' };
   douyinBridgeUrl?: string;
   roomControl: RoomControlSnapshot;
-  settings: { livePlatform: 'bilibili' | 'douyin'; douyinRoomId: string; roomId: number | null; character: string; template: string; voice: string; tts: TtsSettings; readOnlyQueries: QuerySettings; stagePort: number; idleAfterSec: number; gameChatGapSec?: number; distillModel: string; ownRooms: number[]; broadcast: boolean; areaId: number | null; liveTitle: string; pushProtocol: 'srt' | 'rtmp'; streamKbps: number; asrPython: string; asrModel: string; boardText: string; noticeText?: string; pace?: { welcomeSec?: number | 'off'; thanksSec?: number; followSec?: number; chatPicks?: number }; blocked?: BlockedViewer[] };
+  settings: { livePlatform: 'bilibili' | 'douyin'; douyinRoomId: string; roomId: number | null; character: string; template: string; voice: string; tts: TtsSettings; readOnlyQueries: QuerySettings; rehearsalVideoEnabled: boolean; stagePort: number; idleAfterSec: number; gameChatGapSec?: number; distillModel: string; ownRooms: number[]; broadcast: boolean; areaId: number | null; liveTitle: string; pushProtocol: 'srt' | 'rtmp'; streamKbps: number; asrPython: string; asrModel: string; boardText: string; noticeText?: string; pace?: { welcomeSec?: number | 'off'; thanksSec?: number; followSec?: number; chatPicks?: number }; blocked?: BlockedViewer[] };
   /** FEAT-006：会话上下文视图（saved/health/active），内部 bindings 不回显 */
   sessionContext?: SessionContextStateView;
   workbench?: WorkbenchView;
@@ -1108,6 +1108,10 @@ export function Console() {
               <label><input type="checkbox" checked={settings?.readOnlyQueries?.publicSearch ?? false} disabled={busy} onChange={(event) => { const enabled = event.target.checked; run(async () => { await api('settings', { readOnlyQueries: { publicSearch: enabled } }); await refresh(); }); }} /> 启用公开资料搜索</label>
               <SecretField label="GLM Coding Plan API Key" ref_={SECRET_REFS.glm} configured={secrets.glm ?? null} hint="GLM Coding Plan API Key" />
               <p>凭据：{host?.queryCredential === 'error' ? '读取失败' : (secrets.glm ?? (host?.queryCredential === 'configured')) ? '已配置' : '未配置'}；服务：{host?.queryService === 'available' ? '上次可用' : host?.queryService === 'incompatible' ? '返回不兼容' : '未验证'}</p>
+              <h4>B 站视频点播（本机彩排）</h4>
+              <p className="dl-hint">默认关闭。开启后本机彩排的主播可以匿名搜索、播放、停止 B 站公开视频（只读公开访问，不使用开播账号，也没有公屏发送、私信等账号操作）。只在未开始直播时可改；正式 B 站和抖音直播场次不提供这个开关的能力。</p>
+              <label><input type="checkbox" checked={settings?.rehearsalVideoEnabled ?? false} disabled={busy || !host?.runtime?.localRehearsal} onChange={(event) => { const enabled = event.target.checked; run(async () => { await api('settings', { rehearsalVideoEnabled: enabled }); await refresh(); }); }} /> 启用 B 站视频点播</label>
+              {!host?.runtime?.localRehearsal && <p className="dl-hint">只在 DSH_LIVESTREAM_LOCAL_REHEARSAL=1 的本机彩排里可用。</p>}
             </section>
             <section className="dl-editor-card dl-settings-group" id="livestream-settings-platform" hidden={settingsGroup !== 'platform'} tabIndex={-1}>
             <h3>平台与公屏</h3>
