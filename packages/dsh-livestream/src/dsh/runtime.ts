@@ -314,6 +314,8 @@ export const hooks: {
   /** 存一个机密（扫码登录拿到的 Cookie）；没有凭据服务时抛错 */
   setSecret: (name: string, value: string) => Promise<void>;
   push: (sessionId: string, text: string, now?: boolean, topic?: Topic) => Promise<boolean>;
+  canSuggestVideo: (sessionId: string) => boolean;
+  canUseTool: (sessionId: string, name: string) => boolean;
   initializeWatch: (sessionId: string) => void;
   complete: ((model: string, system: string, user: string) => Promise<string>) | null;
   log: (level: 'info' | 'warn', message: string) => void;
@@ -321,6 +323,8 @@ export const hooks: {
   secret: async (name) => process.env[name] ?? '',
   setSecret: async () => { throw new Error('这个 DSH 没有凭据服务，存不了'); },
   push: async () => false,
+  canSuggestVideo: () => false,
+  canUseTool: () => false,
   initializeWatch: () => {},
   complete: null,
   log: (level, message) => (level === 'warn' ? console.warn : console.log)(`[dsh-livestream] ${message}`),
@@ -380,6 +384,8 @@ const distill: DistillLlm = async (system, user) => {
 export const show = new LiveShow(
   {
     push: (sessionId, text, now, topic) => hooks.push(sessionId, text, now, topic),
+    canSuggestVideo: (sessionId) => hooks.canSuggestVideo(sessionId),
+    canUseTool: (sessionId, name) => hooks.canUseTool(sessionId, name),
     initializeWatch: (sessionId) => hooks.initializeWatch(sessionId),
     synthesize: (text, signal, voice) => {
       if (voice) return speech(text, signal, voice);

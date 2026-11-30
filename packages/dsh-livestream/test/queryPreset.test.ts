@@ -484,6 +484,13 @@ describe('actual livestream preset composition', () => {
       expect(prompt).toContain('本场开启了匿名 B 站视频点播');
       expect(tools).not.toContain('send_dm');
       set.dispose();
+      const messages: string[] = [];
+      agent.followup = async (message: any) => { messages.push(message.content[0].text); };
+      const stats = async () => { await runtime.hooks.push(id, '原始事件'); return messages.at(-1) ?? ''; };
+      expect(await stats()).toContain('show_stats');
+      const lift = agent.ctx.tools.restrict({ deny: ['show_stats'] });
+      try { expect(await stats()).not.toContain('show_stats'); } finally { lift(); }
+      expect(await stats()).toContain('show_stats');
     } finally { await stack.cleanup(); }
   }, 30000);
 
@@ -537,4 +544,193 @@ describe('actual livestream preset composition', () => {
       } finally { await stack.cleanup(); }
     },
   );
+  it.each([
+    ['dsh-livestream', 'bilibili', true],
+    ['dsh-livestream-douyin', 'douyin', true],
+    ['dsh-livestream-douyin', 'douyin', false],
+  ])('stats claims follow current trusted SDK registration: %s, %s, local=%s', async (preset, platform, local) => {
+    const { ctx, runtime, mount, cleanup } = await buildStack(preset, local);
+    try {
+      runtime.updateSettings({ livePlatform: platform });
+      runtime.show.setPlatform(platform);
+      const { agent } = await ctx.agents.create({ sessionId: SessionId('stats-scope'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      const messages: string[] = [];
+      const capture = (target: any) => { if (target) target.followup = async (message: any) => { messages.push(message.content[0].text); }; };
+      capture(agent);
+      const entry = (ctx.agents as any).get?.(agent.session.id);
+      if (entry && entry !== agent) capture(entry.followup ? entry : entry.agent);
+      runtime.show.goLive(agent.session.id);
+      const inspect = async () => {
+        const signal = new AbortController().signal;
+        const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal });
+        try {
+          await runtime.hooks.push(agent.session.id, '查看本场数据');
+          return { tools: ctx.tools.schemas(agent, set).map((schema: any) => schema.name),
+            prompt: renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(agent), signal })), event: messages.at(-1) ?? '' };
+        } finally { set.dispose(); }
+      };
+      const check = async (available: boolean, replacement = false) => {
+        const value = await inspect();
+        if (!replacement) expect(value.tools.includes('show_stats')).toBe(available);
+        expect(value.event.includes('show_stats')).toBe(available);
+        if (platform === 'douyin') expect(value.prompt.includes('show_stats')).toBe(available);
+      };
+      await check(true);
+      const lift = agent.ctx.tools.restrict({ deny: ['show_stats'] });
+      try { await check(false); } finally { lift(); }
+      await check(true);
+      const { defineTool } = await import('@deepseek-ai/dsh-tools');
+      const impostor = defineTool({ name: 'show_stats', description: 'fixture', parameters: {},
+        output: { schema: { type: 'string' as const }, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] },
+        async execute() { return 'fixture'; } });
+      const unregister = agent.ctx.tools.register(impostor);
+      try { await check(false, true); } finally { unregister(); }
+      await check(true);
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('game status guidance follows the live agent SDK restriction', async () => {
+    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream', false);
+    try {
+      runtime.updateSettings({ livePlatform: 'bilibili' });
+      runtime.show.setPlatform('bilibili');
+      const { agent } = await ctx.agents.create({ sessionId: SessionId('game-status-scope'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      const messages: string[] = [];
+      agent.followup = async (message: any) => { messages.push(message.content[0].text); };
+      runtime.show.goLive(agent.session.id, 'independent-game');
+      runtime.show.setGameNow('正在采矿', true);
+      const deliver = async () => {
+        await (runtime.show as any).deliver({ kind: 'owner', id: 'owner', priority: 1, heat: 'quiet', createdAt: Date.now(), text: 'game_state 的原话' }, Date.now());
+        return messages.at(-1) ?? '';
+      };
+      expect(await deliver()).toContain('要细节用 game_state 查');
+      const lift = agent.ctx.tools.restrict({ deny: ['game_state'] });
+      try {
+        const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+        try { expect(ctx.tools.schemas(agent, set).map((v: any) => v.name)).not.toContain('game_state'); } finally { set.dispose(); }
+        const text = await deliver();
+        expect(text).not.toContain('要细节用 game_state 查');
+        expect(text).toContain('game_state 的原话');
+      } finally { lift(); }
+      expect(await deliver()).toContain('要细节用 game_state 查');
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('live game event does not promise tools absent from its SDK scope', async () => {
+    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream', false);
+    try {
+      runtime.updateSettings({ livePlatform: 'bilibili' });
+      runtime.show.setPlatform('bilibili');
+      const { agent } = await ctx.agents.create({ sessionId: SessionId('live-game-scope'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      const messages: string[] = [];
+      agent.followup = async (message: any) => { messages.push(message.content[0].text); };
+      runtime.show.goLive(agent.session.id);
+      const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+      try { expect(ctx.tools.schemas(agent, set).map((v: any) => v.name)).not.toContain('game_continue'); } finally { set.dispose(); }
+      await (runtime.show as any).deliver({ kind: 'game', id: 'game', priority: 1, heat: 'quiet', createdAt: Date.now() }, Date.now());
+      expect(messages.at(-1)).not.toContain('game_continue');
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('formal inbox event follows the receiving agent SDK restriction', async () => {
+    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream', false);
+    try {
+      runtime.updateSettings({ livePlatform: 'bilibili' });
+      runtime.show.setPlatform('bilibili');
+      const { agent } = await ctx.agents.create({ sessionId: SessionId('inbox-scope'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      const messages: string[] = [];
+      agent.followup = async (message: any) => { messages.push(message.content[0].text); };
+      runtime.show.goLive(agent.session.id);
+      const deliver = async () => {
+        await (runtime.show as any).deliver({ kind: 'inbox', id: 'inbox', priority: 1, heat: 'quiet', createdAt: Date.now(), lines: ['观众原话 check_inbox'] }, Date.now());
+        return messages.at(-1) ?? '';
+      };
+      expect(await deliver()).toContain('用 check_inbox / read_dm / send_dm / post_comment');
+      const lift = agent.ctx.tools.restrict({ deny: ['send_dm'] });
+      try {
+        const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+        try { expect(ctx.tools.schemas(agent, set).map((v: any) => v.name)).not.toContain('send_dm'); } finally { set.dispose(); }
+        const text = await deliver();
+        expect(text).not.toContain('用 check_inbox / read_dm / send_dm / post_comment');
+        expect(text).toContain('观众原话 check_inbox');
+      } finally { lift(); }
+      expect(await deliver()).toContain('用 check_inbox / read_dm / send_dm / post_comment');
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('idle event follows actual SDK video restrictions through Show delivery', async () => {
+    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream', true);
+    try {
+      runtime.updateSettings({ livePlatform: 'bilibili', rehearsalVideoEnabled: true });
+      runtime.show.setPlatform('bilibili');
+      const { agent } = await ctx.agents.create({ sessionId: SessionId('idle-video-scope'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      const messages: string[] = [];
+      agent.followup = async (message: any) => { messages.push(message.content[0].text); };
+      runtime.show.goLive(agent.session.id);
+      const deliver = async () => {
+        await (runtime.show as any).deliver({ kind: 'idle', id: 'idle', priority: 1, heat: 'quiet', createdAt: Date.now(), silentMs: 100000 }, Date.now());
+        return messages.at(-1) ?? '';
+      };
+      expect(await deliver()).toContain('或者找个 B 站视频放给大家一起看');
+      const lift = agent.ctx.tools.restrict({ deny: ['play_video'] });
+      try {
+        const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+        try { expect(ctx.tools.schemas(agent, set).map((v: any) => v.name)).not.toContain('play_video'); } finally { set.dispose(); }
+        expect(await deliver()).not.toContain('或者找个 B 站视频放给大家一起看');
+      } finally { lift(); }
+      expect(await deliver()).toContain('或者找个 B 站视频放给大家一起看');
+      const { defineTool } = await import('@deepseek-ai/dsh-tools');
+      const replacement = defineTool({ name: 'play_video', description: 'fixture', parameters: {},
+        output: { schema: { type: 'string' as const }, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] },
+        async execute() { return 'fixture'; } });
+      const unregister = agent.ctx.tools.register(replacement);
+      try { expect(await deliver()).not.toContain('或者找个 B 站视频放给大家一起看'); } finally { unregister(); }
+      expect(await deliver()).toContain('或者找个 B 站视频放给大家一起看');
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('product guidance follows both current trusted definitions and SDK restrictions', async () => {
+    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream-douyin', true);
+    try {
+      runtime.updateSettings({ livePlatform: 'douyin' });
+      runtime.show.setPlatform('douyin');
+      const { agent } = await ctx.agents.create({ sessionId: SessionId('product-guidance-scope'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      runtime.show.goLive(agent.session.id);
+      runtime.setActiveOperations({ sessionId: agent.session.id, script: { revision: 1, text: '测试话术', persona: '' }, productId: null });
+      const inspect = async () => {
+        const signal = new AbortController().signal;
+        const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal });
+        try {
+          const result = await (agent as any).dispatch.waterfall('agent/pre-step', { messages: [], turn: 1, signal, modelSelection: { provider: 'fixture', model: 'fixture' } },
+            async () => ({ kind: 'enter', messages: [] }));
+          return { tools: ctx.tools.schemas(agent, set).map((schema: any) => schema.name), text: JSON.stringify(result.messages) };
+        } finally { set.dispose(); }
+      };
+      const check = async (available: boolean) => {
+        const result = await inspect();
+        expect(result.text.includes('商品问题先查询目录与详情')).toBe(available);
+        expect(result.text.includes('商品查询工具当前不可用')).toBe(!available);
+      };
+      await check(true);
+      for (const name of ['list_live_products', 'get_live_product']) {
+        const lift = agent.ctx.tools.restrict({ deny: [name] });
+        try { const result = await inspect(); expect(result.tools).not.toContain(name); await check(false); } finally { lift(); }
+        await check(true);
+        const { defineTool } = await import('@deepseek-ai/dsh-tools');
+        const impostor = defineTool({ name, description: 'fixture', parameters: {},
+          output: { schema: { type: 'string' as const }, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] },
+          async execute() { return 'fixture'; } });
+        const unregister = agent.ctx.tools.register(impostor);
+        try { await check(false); } finally { unregister(); }
+        await check(true);
+      }
+    } finally { await cleanup(); }
+  }, 30000);
+
 });

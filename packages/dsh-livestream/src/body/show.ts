@@ -51,6 +51,8 @@ export interface ShowHooks {
    * now：插进她这一轮的下一步（她在玩游戏、一轮没完时）；不然排到下一轮
    */
   push(sessionId: string, text: string, now?: boolean, topic?: Topic): Promise<boolean>;
+  canSuggestVideo?(sessionId: string): boolean;
+  canUseTool?(sessionId: string, name: string): boolean;
   initializeWatch?(sessionId: string): void;
   /** 合成一句话的语音（mp3）和逐字时间；没配密钥或失败返回 null（只有字幕，按字数走） */
   /** voice：嘉宾用自己的音色；不给就是她的 */
@@ -182,7 +184,7 @@ function originalWords(topic: Topic | null): string {
 
 /** 插件重启、游戏线还在把游戏开回来时，给直播线看的游戏情况 */
 const GAME_RESTARTING = '插件刚重启了一下，游戏也跟着断了，正在重新开（还没回到游戏里）';
-const GAME_LINE_RESUMED = '直播插件刚重启了一下，游戏那局也跟着断了：用 game_start 重新开，存档还在，接着玩。';
+const GAME_LINE_RESUMED = '直播插件刚重启了一下，游戏那局也跟着断了，存档还在。根据本轮可用的操作尝试恢复游戏并接着玩；没有可用操作就等待或说明情况。';
 const GAME_LINE_END = '直播结束了，这局就停在这里：这一轮到这儿结束，不用再调游戏工具，也不用再说话。';
 /** 她在玩游戏时，嘴里还排着这么多句没念完，就先不推新的弹幕 */
 const GAME_MOUTH_BACKLOG = 2;
@@ -868,6 +870,8 @@ export class LiveShow {
     const d = new Date(now);
     const prompt = topicText(topic, {
       platform: this.platform,
+      canSuggestVideo: !!this.brainSession && this.hooks.canSuggestVideo?.(this.brainSession) === true,
+      canUseTool: (name) => !!this.brainSession && this.hooks.canUseTool?.(this.brainSession, name) === true,
       viewerCard: (u: LiveUser) => this.platform === 'bilibili' ? this.memory.viewerCard(u, now) : '',
       lastRecap: topic.kind === 'opening' && this.memoryStream ? this.memory.lastRecap() : undefined,
       today: topic.kind === 'opening' || topic.kind === 'ending' ? whenNow(d) : undefined,
