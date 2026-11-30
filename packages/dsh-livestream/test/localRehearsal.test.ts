@@ -31,7 +31,7 @@ describe('local rehearsal mode', () => {
       connection: { fetch: { register(route: { path: string; fetch: (request: Request) => Response }) { routes.set(route.path, route.fetch); return () => {}; } } },
     });
     agent.apply({
-      effect(effect: () => unknown, label?: string) { if (label?.endsWith(' tool')) effect(); },
+      effect(effect: () => unknown, label?: string) { if (label?.endsWith(' tool') || label?.endsWith('tools')) effect(); },
       tools: { register(tool: { name: string; execute: (args: object) => Promise<string> }, options?: any) { tools.push(tool.name); if (options?.when) conditions.set(tool.name, options.when); if (tool.name === 'show_stats') statsTool = tool; return () => {}; } },
       get(name: string) { return name === 'agents' ? { get: () => ({ followup }) } : undefined; },
     });
@@ -58,7 +58,8 @@ describe('local rehearsal mode', () => {
   });
 
   it('admits only statistics before going on air with queries disabled', async () => {
-    expect(tools.toSorted()).toEqual(['get_live_product', 'list_live_products', 'public_search', 'show_stats', 'weather_lookup']);
+    // FEAT-022：彩排点播工具稳定登记（可见性按 when 计算），默认关闭时同样不可见
+    expect(tools.toSorted()).toEqual(['get_live_product', 'list_live_products', 'play_video', 'public_search', 'search_videos', 'show_stats', 'stop_video', 'weather_lookup']);
     for (const when of conditions.values()) expect(await when({ agent: { session: { id: 'live' } }, signal: new AbortController().signal })).toBe(false);
   });
 
@@ -77,7 +78,10 @@ describe('local rehearsal mode', () => {
     expect(events.find((event) => event.type === 'board')?.text).toContain('本地彩排');
     expect(await runtime.hooks.push('test-session', '开场')).toBe(true);
     const message = followup.mock.calls.at(-1)?.[0];
-    expect(message.content[0].text).toContain('视频、游戏、账号和社交工具均不可用');
+    // FEAT-022：关闭时提示明确说明本场未开启，媒体工具不在能力清单里
+    expect(message.content[0].text).toContain('本场未开启 B 站视频点播');
+    expect(message.content[0].text).toContain('游戏、账号和社交工具均不可用');
+    expect(message.content[0].text.includes('search_videos')).toBe(false);
     expect(message.content[0].text).toContain('开场');
   });
 

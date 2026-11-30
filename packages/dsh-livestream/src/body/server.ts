@@ -23,6 +23,7 @@ import type { AssetType } from '../shared/stageDesign';
 import type { StageEvent } from '../stage/protocol';
 import type { Packs } from './packs';
 import type { Stage } from './stage';
+import { biliCdnTarget, fetchBiliTarget } from '../shared/biliTarget';
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -356,14 +357,14 @@ export class StageServer {
     req.on('close', () => abort.abort());
     let upstream: Response;
     try {
-      upstream = await fetch(source, {
+      ({ response: upstream } = await fetchBiliTarget(source, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
           Referer: 'https://www.bilibili.com/',
           ...(req.headers.range ? { Range: req.headers.range } : {}),
         },
         signal: abort.signal,
-      });
+      }, biliCdnTarget));
     } catch (err) {
       if (!abort.signal.aborted) this.options.log?.('warn', `视频取不到：${(err as Error).message}`);
       if (!res.headersSent) res.writeHead(502);

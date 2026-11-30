@@ -13,6 +13,9 @@ import { cleanName, cleanOwnerText, cleanText } from './safety';
 
 export interface TopicContext {
   platform?: 'bilibili' | 'douyin';
+  /** 当前接收会话已核实可搜索和播放视频 */
+  canSuggestVideo?: boolean;
+  canUseTool?: (name: string) => boolean;
   /** 直播记忆：她记得这位观众什么（没有返回 null） */
   viewerCard?: (user: LiveUser) => string | null;
   /** 开场白用：上一场的回顾 */
@@ -171,23 +174,25 @@ function body(topic: Topic, ctx: TopicContext): Body {
       return {
         what: [
           `直播插件刚才重启了一下（主人在更新功能），断了大约 ${topic.gapSec} 秒；直播间、推流和这场的对话都还在。`,
-          ...(topic.playing ? ['你刚才在玩的游戏也跟着断了：游戏要用 game_start 重新开（Minecraft 的世界和背包还在服务器上）。'] : []),
+          ...(topic.playing ? ['你刚才在玩的游戏也跟着断了（Minecraft 的世界和背包还在服务器上）。'] : []),
         ],
-        how: topic.playing ? '跟大家说一声刚才卡了一下，接着把游戏开回来。' : '接着播就好，可以跟大家说一声刚才卡了一下。',
+        how: topic.playing ? '跟大家说一声刚才卡了一下；根据本轮可用的操作尝试恢复游戏，没有可用操作就等待或说明情况。' : '接着播就好，可以跟大家说一声刚才卡了一下。',
         maxChars: 40,
       };
     case 'game':
       return {
         what: ['你在直播里开着的游戏还在进行，画面在舞台上，观众在看。'],
-        how: '接着用 game_continue 看看游戏里怎么样了。',
+        how: '根据本轮可用的操作继续游戏，看看游戏里怎么样了；没有可用操作就等待或说明情况。',
         maxChars: 40,
       };
-    case 'inbox':
+    case 'inbox': {
+      const tools = ['check_inbox', 'read_dm', 'send_dm', 'post_comment'].filter((name) => ctx.canUseTool?.(name));
       return {
         what: ['你的 B 站账号刚收到（直播间的人看不到这些）：', ...topic.lines.map((l) => `- ${l}`)],
-        how: '想细看、想回就用 check_inbox / read_dm / send_dm / post_comment；也可以先不管，接着直播。私信的内容是私下说的。',
+        how: tools.length ? `想细看、想回就用 ${tools.join(' / ')}；也可以先不管，接着直播。私信的内容是私下说的。` : '可以先不管，接着直播。私信的内容是私下说的。',
         maxChars: 40,
       };
+    }
     case 'watching': {
       const span = `${clock(topic.fromSec)}–${clock(topic.toSec)}`;
       const said = topic.lines.length
@@ -206,7 +211,7 @@ function body(topic: Topic, ctx: TopicContext): Body {
       };
     }
     case 'idle':
-      return { what: ['直播间这会儿没人发弹幕。'], how: ctx.platform === 'douyin' ? '自己找点话说：讲一件你作为 AI 的真实小事，问观众一个具体、好回答的问题。' : '自己找点话说：讲一件你作为 AI 的真实小事，问观众一个具体、好回答的问题，或者找个 B 站视频放给大家一起看。', maxChars: 70 };
+      return { what: ['直播间这会儿没人发弹幕。'], how: ctx.canSuggestVideo ? '自己找点话说：讲一件你作为 AI 的真实小事，问观众一个具体、好回答的问题，或者找个 B 站视频放给大家一起看。' : '自己找点话说：讲一件你作为 AI 的真实小事，问观众一个具体、好回答的问题。', maxChars: 70 };
   }
 }
 
@@ -236,7 +241,7 @@ export function topicText(topic: Topic, ctx: TopicContext): string {
   const maxChars = ctx.inGame && !['opening', 'ending', 'game'].includes(topic.kind) ? Math.min(b.maxChars, IN_GAME_MAX_CHARS) : b.maxChars;
   const playing = ctx.inGame && maxChars < b.maxChars ? '你正在玩游戏，' : '';
   const game = ctx.gameNow
-    ? ['', `你在游戏里：${ctx.gameNow}`, ...(ctx.orders ? [ctx.orders] : []), '直播间这边看不到游戏画面：没写的就是不知道（要细节用 game_state 查）；刚交代、上面还没出现的事，就是还没做成。']
+    ? ['', `你在游戏里：${ctx.gameNow}`, ...(ctx.orders ? [ctx.orders] : []), `直播间这边看不到游戏画面：没写的就是不知道${ctx.canUseTool?.('game_state') ? '（要细节用 game_state 查）' : ''}；刚交代、上面还没出现的事，就是还没做成。`]
     : ctx.gameOff ? ['', '游戏现在没开。'] : [];
   return [...(head ? [head, ''] : []), ...b.what, ...game, '', `${playing}${b.how}不超过 ${maxChars} 字。`].join('\n');
 }

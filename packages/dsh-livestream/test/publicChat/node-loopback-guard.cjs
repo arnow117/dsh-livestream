@@ -24,8 +24,10 @@ function endpoint(args, listening) {
 net.Socket.prototype.connect = function (...args) { endpoint(args, false); return originalConnect.apply(this, args); };
 net.Server.prototype.listen = function (...args) { endpoint(args, true); return originalListen.apply(this, args); };
 const local = (name, options) => {
-  if (name !== 'localhost' && name !== '127.0.0.1') return reject('dns');
-  return options && options.all ? [{ address:'127.0.0.1', family:4 }] : { address:'127.0.0.1', family:4 };
+  if (name !== 'localhost' && name !== '127.0.0.1' && name !== '::1') return reject('dns');
+  const address = name === '::1' ? '::1' : '127.0.0.1';
+  const family = name === '::1' ? 6 : 4;
+  return options && options.all ? [{ address, family }] : { address, family };
 };
 dns.lookup = (name, options, callback) => {
   if (typeof options === 'function') { callback = options; options = {}; }

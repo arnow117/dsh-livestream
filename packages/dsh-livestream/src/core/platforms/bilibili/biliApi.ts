@@ -8,7 +8,7 @@
  */
 
 import crypto from 'crypto';
-import { assertBiliCurrent } from '../../../shared/biliOperations';
+import { biliApiHost, checkBiliScope, fetchBiliTarget, type BiliRequestScope } from '../../../shared/biliTarget';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const TIMEOUT_MS = 10_000;
@@ -44,9 +44,10 @@ export interface DanmuServer {
   wss_port: number;
 }
 
-async function getJson<T>(url: string, cookie?: string): Promise<T> {
-  assertBiliCurrent();
-  const res = await fetch(url, {
+async function getJson<T>(url: string, cookie?: string, scope?: BiliRequestScope): Promise<T> {
+  checkBiliScope(scope);
+  const host = new URL(url).hostname === 'api.live.bilibili.com' ? 'api.live.bilibili.com' : 'api.bilibili.com';
+  const { response: res } = await fetchBiliTarget(url, {
     headers: {
       'User-Agent': UA,
       Referer: 'https://live.bilibili.com/',
@@ -54,7 +55,7 @@ async function getJson<T>(url: string, cookie?: string): Promise<T> {
       ...(cookie ? { Cookie: cookie } : {}),
     },
     signal: AbortSignal.timeout(TIMEOUT_MS),
-  });
+  }, biliApiHost(host), { scope });
   if (!res.ok) throw new Error(`HTTP ${res.status} ${new URL(url).pathname}`);
   return (await res.json()) as T;
 }
@@ -70,11 +71,12 @@ function cookieValue(cookie: string, name: string): string | undefined {
 }
 
 /** 校验 Cookie、取 WBI 密钥；没有 buvid3 时向 B 站申请一个 */
-export async function createBiliSession(userCookie: string): Promise<BiliSession> {
+export async function createBiliSession(userCookie: string, scope?: BiliRequestScope): Promise<BiliSession> {
   let cookie = userCookie.trim().replace(/;\s*$/, '');
   let buvid = cookieValue(cookie, 'buvid3');
   if (!buvid) {
-    const spi = await getJson<ApiResponse<{ b_3: string }>>('https://api.bilibili.com/x/frontend/finger/spi');
+    const spi = await getJson<ApiResponse<{ b_3: string }>>('https://api.bilibili.com/x/frontend/finger/spi', undefined, scope);
+    checkBiliScope(scope);
     buvid = spi.data?.b_3 ?? '';
     cookie = cookie ? `${cookie}; buvid3=${buvid}` : `buvid3=${buvid}`;
   }
@@ -82,8 +84,9 @@ export async function createBiliSession(userCookie: string): Promise<BiliSession
   // 未登录时 nav 返回 -101，但 data.wbi_img 照样给
   const nav = await getJson<ApiResponse<{ isLogin?: boolean; mid?: number; wbi_img: { img_url: string; sub_url: string } }>>(
     'https://api.bilibili.com/x/web-interface/nav',
-    cookie,
+    cookie, scope,
   );
+  checkBiliScope(scope);
   if (!nav.data?.wbi_img) throw new Error(`获取 B 站签名密钥失败：${nav.code} ${nav.message ?? ''}`);
   const loggedIn = nav.data.isLogin === true;
   const key = (url: string) => url.slice(url.lastIndexOf('/') + 1).split('.')[0];

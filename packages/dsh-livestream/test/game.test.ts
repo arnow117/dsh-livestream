@@ -64,7 +64,8 @@ describe('playing a game on stream', () => {
     show.turnEnded('s1');
     await vi.advanceTimersByTimeAsync(10_000);
     expect(pushed).toHaveLength(2);
-    expect(pushed[1]).toContain('game_continue');
+    expect(pushed[1]).toContain('根据本轮可用的操作继续游戏');
+    expect(pushed[1]).not.toContain('game_continue');
     show.turnEnded('s1');
     show.showGame(null);
     await vi.advanceTimersByTimeAsync(10_000);
@@ -179,7 +180,8 @@ describe('game line: the game in its own session', () => {
     show.turnEnded('game');
     await vi.advanceTimersByTimeAsync(7_000);
     expect(to('game')).toHaveLength(2);
-    expect(to('game')[1]).toContain('game_continue');
+    expect(to('game')[1]).toContain('根据本轮可用的操作继续游戏');
+    expect(to('game')[1]).not.toContain('game_continue');
     expect(pushed.filter((p) => p.session === 'live').every((p) => !p.now)).toBe(true);
     show.dispose();
   });
@@ -278,7 +280,8 @@ describe('game line: the game in its own session', () => {
     // 重启后马上存的快照仍然记着在玩（再重启一次也不会忘）
     expect(saved[saved.length - 1]).toMatchObject({ gameSessionId: 'game', playing: true });
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(pushed.filter((p) => p.session === 'game').map((p) => p.text)[0]).toContain('game_start');
+    expect(pushed.filter((p) => p.session === 'game').map((p) => p.text)[0]).toContain('存档还在');
+    expect(pushed.filter((p) => p.session === 'game').map((p) => p.text)[0]).not.toContain('game_start');
     // 直播线知道游戏断了，不照着记忆讲
     show.turnEnded('live');
     show.inject(chat('1', '挖到钻石了吗'));

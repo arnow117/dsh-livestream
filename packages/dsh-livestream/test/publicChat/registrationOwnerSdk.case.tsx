@@ -14,6 +14,12 @@ import { applySettingsPatch, DEFAULT_PUBLIC_CHAT_SETTINGS, parsePublicChatSettin
   serializePublicChatSettings, isRegistrationConfigured, type PublicChatSettings } from '../../src/publicChat/settings';
 import { registrationPolicy, renderRegistrationReply } from '../../src/publicChat/registrationPolicy';
 
+// A synthetic policy exercises the configured UI without putting a real URL in
+// the public package. Other tests verify the shipped empty policy separately.
+vi.mock('../../src/publicChat/httpHelper/registration_policy.json', async () => ({
+  default: (await import('./fixtures/registration-policy.json')).default,
+}));
+
 const baseView: PublicChatView = {
   available: false, starting: false, hold: false, grant: null, identity: null,
   messages: [], controls: [],

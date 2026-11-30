@@ -163,6 +163,7 @@ function makeState(roomControl: DouyinRoomControl) {
       livePlatform: settings.livePlatform, douyinRoomId: settings.douyinRoomId, roomId: settings.roomId,
       character: settings.character, template: settings.template, voice: settings.voice, tts: settings.tts,
       readOnlyQueries: settings.readOnlyQueries, publicChat: settings.publicChat, stagePort: settings.stagePort,
+      rehearsalVideoEnabled: settings.rehearsalVideoEnabled,
       idleAfterSec: settings.idleAfterSec, gameChatGapSec: settings.gameChatGapSec, distillModel: settings.distillModel,
       ownRooms: settings.ownRooms, broadcast: localRehearsal ? false : settings.broadcast, areaId: settings.areaId,
       liveTitle: settings.liveTitle, pushProtocol: settings.pushProtocol, streamKbps: settings.streamKbps,
@@ -675,6 +676,11 @@ export function apply(ctx: HostContext): void {
       try { next.readOnlyQueries = mergeQuerySettings(settings.readOnlyQueries, patch.readOnlyQueries); }
       catch { return fail('查询设置无效'); }
     }
+    // FEAT-022：点播开关只接受严格布尔；实质变更只在未开播、未收尾时可提交（409 时整个设置更新不落地）
+    if (patch.rehearsalVideoEnabled !== undefined) {
+      if (typeof patch.rehearsalVideoEnabled !== 'boolean') return fail('点播开关无效');
+      next.rehearsalVideoEnabled = patch.rehearsalVideoEnabled;
+    }
     if (patch.idleAfterSec !== undefined) next.idleAfterSec = Math.max(10, Math.min(600, Number(patch.idleAfterSec) || 45));
     if (patch.gameChatGapSec !== undefined) next.gameChatGapSec = Math.max(5, Math.min(120, Number(patch.gameChatGapSec) || 15));
     if (patch.pace !== undefined) next.pace = cleanPace({ ...settings.pace, ...patch.pace });
@@ -731,6 +737,11 @@ export function apply(ctx: HostContext): void {
     if ((next.livePlatform ?? settings.livePlatform) === 'douyin'
       && (patch.blocked !== undefined || own !== undefined || patch.broadcast === true)) {
       return fail('抖音只读接入不支持 B 站账号或推流设置');
+    }
+    const rehearsalVideoChanged = next.rehearsalVideoEnabled !== undefined
+      && next.rehearsalVideoEnabled !== settings.rehearsalVideoEnabled;
+    if (rehearsalVideoChanged && (show.isOnAir || show.isEnding)) {
+      return fail('点播开关只在未开始或未收尾的场次更改', 409);
     }
     const repaint = (next.character && next.character !== settings.character) || (next.template && next.template !== settings.template);
     // 换了 Python 或模型：关掉正在跑的识别进程，下次用新的

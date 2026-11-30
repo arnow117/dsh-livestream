@@ -83,6 +83,23 @@ describe('actual preset prompt scope', () => {
       const overridden = await ctx.systemPrompt.assemble(assembleContextFor(agent, signal.signal));
       expect(overridden.sections[0].text).toContain('仅在 send_public_chat_reply 对当前唯一原弹幕可用时');
       expect(overridden.sections[0].text).not.toContain('不向抖音发言或推流');
+      const inspect = async () => {
+        const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'model' }, signal: signal.signal });
+        try {
+          return { tools: ctx.tools.schemas(agent, set).map((item: { name: string }) => item.name),
+            persona: (await ctx.systemPrompt.assemble(assembleContextFor(agent, signal.signal))).sections[0].text };
+        } finally { set.dispose(); }
+      };
+      expect((await inspect()).tools).toContain('send_public_chat_reply');
+      const lift = agent.ctx.tools.restrict({ deny: ['send_public_chat_reply'] });
+      try {
+        const denied = await inspect();
+        expect(denied.tools).not.toContain('send_public_chat_reply');
+        expect(denied.persona).not.toContain('仅在 send_public_chat_reply');
+      } finally { lift(); }
+      const allowed = await inspect();
+      expect(allowed.tools).toContain('send_public_chat_reply');
+      expect(allowed.persona).toContain('仅在 send_public_chat_reply');
       runtime.publicChatBridge.replyAvailable = () => false;
       const restored = await ctx.systemPrompt.assemble(assembleContextFor(agent, signal.signal));
       expect(restored.sections[0].text).toBe(section.text);
