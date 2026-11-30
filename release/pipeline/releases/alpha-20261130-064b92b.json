@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "releaseId": "alpha-20261130-064b92b",
+  "channel": "alpha",
+  "candidateId": "dsh-livestream-workbench",
+  "contract": "workbench-1",
+  "pluginVersion": "0.0.1",
+  "sourceCommit": "064b92b45f2ec16aa81cf94363c34092df91d688",
+  "sourceRef": "refs/tags/alpha-20261130-feat022",
+  "archiveSha256": "5f82380d9b2a95e64927d272d7451cd464c5cd569a536cd2ea90c577734b250c",
+  "installIdentity": "083ef99f0b9da5c0e2b7f96b9fb39f7a3dc61956c1f21cd7ee5766444e25fee0",
+  "previousStableIdentity": null,
+  "builtAt": "2026-11-30T10:27:00Z",
+  "notes": "双平台本地彩排可选匿名 B 站视频点播。旧 Alpha 保留。公开版报名固定链接回复不可用。安装前请核验归档哈希并使用独立已停止的 Harness 工作区。",
+  "evidence": {
+    "releaseNotes": "GitHub Pre-release 正文（alpha-20261130-feat022）",
+    "archiveManifest": "归档内 contents-manifest.json",
+    "components": "归档内 assets.json"
+  },
+  "promotion": {
+    "requiresSameBytes": true,
+    "gates": [
+      {"id": "byte-identity", "description": "归档和安装身份一致", "status": "passed", "evidence": "release.json 和 SHA256SUMS"},
+      {"id": "acceptance-evidence", "description": "独立冷装、舞台冒烟及同版功能验证", "status": "passed", "evidence": "GitHub Pre-release 正文"},
+      {"id": "feedback-window", "description": "Alpha 反馈收口并稳定", "status": "pending", "evidence": null},
+      {"id": "field-evidence", "description": "真实观众侧可见性和实际房间互动", "status": "pending", "evidence": null}
+    ]
+  }
+}
