@@ -4,6 +4,10 @@
 
 <h1 align="center">dsh-livestream</h1>
 
+**macOS arm64 · Alpha 试用**
+
+[下载 Alpha 安装包](https://github.com/arnow117/dsh-livestream/releases/tag/alpha-20261129-r2) · [安装说明](https://github.com/arnow117/dsh-livestream/blob/release/alpha-public/release/pipeline/INSTALL.md) · [回退说明](https://github.com/arnow117/dsh-livestream/blob/release/alpha-public/release/pipeline/ROLLBACK.md) · [提交试用反馈](https://github.com/arnow117/dsh-livestream/issues/new?template=alpha-feedback.yml)
+
 <p align="center">
   <b>DeepSeek Harness 的直播插件：让 DSH 里的 agent 在 B 站直播间当主播。</b><br>
   默认角色是「大肥鱼」。她自己看弹幕、谢礼物、点播视频、给观众写私信，用自己的声音说话。
