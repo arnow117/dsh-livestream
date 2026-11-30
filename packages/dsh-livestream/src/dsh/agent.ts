@@ -1359,9 +1359,9 @@ function applyWithWeather(ctx: AgentContext, source: typeof weatherSource, confi
           try {
             return await inBiliOperation(lease, async () => {
               show.toolCall('search_videos', `「${query.slice(0, 16)}」`, `在搜视频：${query}`);
-              const result = await anonymousVideos.search(query);
-              lease.assertCurrent();
+              const result = await anonymousVideos.search(query).catch(() => null);
               if (!alive()) return closed();
+              lease.assertCurrent();
               if (!result) return '匿名搜索现在不可用（可能被限流或网络问题）：可以直接给我 BV 号、av 号或视频链接来点播。';
               if (!result.hits.length) return `匿名搜索没搜到「${query.slice(0, 30)}」：可以换个说法再试一次，或者直接给我 BV 号、av 号或视频链接。`;
               const lines = [`匿名搜索「${query.slice(0, 30)}」：`];
@@ -1394,8 +1394,8 @@ function applyWithWeather(ctx: AgentContext, source: typeof weatherSource, confi
           try {
             return await inBiliOperation(lease, async () => {
               const ref = await anonymousVideos.resolve(String(args?.video ?? '').trim());
-              if (!ref) return '没认出这个视频：video 填 BV 号、av 号或视频链接。';
               if (!alive()) return closed();
+              if (!ref) return '没认出这个视频：video 填 BV 号、av 号或视频链接。';
               const info = await anonymousVideos.info(ref);
               if (!alive()) return closed();
               if (!info) return `${ref.bvid ?? `av${ref.aid}`} 打不开：可能没有这个视频、被删了，或者 B 站没返回。检查一下号码，或者换一个。`;
@@ -1404,9 +1404,9 @@ function applyWithWeather(ctx: AgentContext, source: typeof weatherSource, confi
               if (!part) return `「${info.title}」只有 ${info.parts.length} P，没有 P${page}。`;
               const window = playbackWindow(info, part, args?.from, args?.seconds);
               if (typeof window === 'string') return window;
-              const url = await anonymousVideos.playUrl(info.bvid, part.cid);
-              lease.assertCurrent();
+              const url = await anonymousVideos.playUrl(info.bvid, part.cid).catch(() => null);
               if (!alive()) return closed(info.title);
+              lease.assertCurrent();
               if (!url) return `「${info.title}」现在匿名放不了（B 站没给能用的公开播放地址），换一个吧。`;
               // 发布前再次核对：没有出声的舞台页时如实提示先打开舞台，不做媒体发布
               if (!show.stage.watchers) return '还没有打开独立舞台：先从控制台打开独立舞台窗口，再点播一次。';

@@ -1,0 +1,80 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'node:http';
+import { StageServer } from '../src/body/server';
+import { Stage } from '../src/body/stage';
+import { BiliVideos } from '../src/body/biliVideo';
+import { fetchBiliTarget, trustedBiliTarget } from '../src/body/biliTarget';
+
+afterEach(() => vi.restoreAllMocks());
+describe('Bilibili URL and initial signing failures', () => {
+  it('rejects untrusted URLs, credentials, ports and lookalike domains', () => {
+    for (const url of ['http://b23.tv/abc', 'https://b23.tv.evil.test/abc', 'https://user@b23.tv/abc', 'https://b23.tv:444/abc', 'https://127.0.0.1/x', 'https://evil.test/BV1rP411P7S6']) expect(trustedBiliTarget(url)).toBe(false);
+    for (const url of ['https://b23.tv/abc', 'https://www.bilibili.com/video/BV1rP411P7S6', 'https://a.bilivideo.com/a', 'https://a.bilivideo.cn/a', 'https://a.hdslb.com/a']) expect(trustedBiliTarget(url)).toBe(true);
+  });
+  it('checks every redirect before fetching it', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 302, headers: { location: 'https://evil.test/BV1rP411P7S6' } }));
+    await expect(fetchBiliTarget('https://b23.tv/abc', {})).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1]?.redirect).toBe('manual');
+  });
+  it('checks the stage proxy target and each redirect without contacting an untrusted host', async () => {
+    let source = 'http://127.0.0.1:1/private';
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:1/private' } }));
+    const server = new StageServer({ port: 0, token: 'test', packageDir: process.cwd(), packs: {} as any, stage: new Stage(), current: () => ({ character: '', template: '' }), media: { source: () => source, report: () => {} } });
+    const request = () => new Promise<number>((resolve, reject) => get(new URL('/video?token=test&id=1', server.url), (res) => { res.resume(); res.on('end', () => resolve(res.statusCode!)); }).on('error', reject));
+    try {
+      await server.start();
+      expect(await request()).toBe(502);
+      expect(fetch).not.toHaveBeenCalled();
+      source = 'https://a.bilivideo.com/clip';
+      expect(await request()).toBe(502);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally { server.stop(); }
+  });
+  it('follows trusted relative redirects with a bounded hop count', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: '/next' } })).mockResolvedValueOnce(new Response('ok'));
+    const result = await fetchBiliTarget('https://a.bilivideo.com/old', {});
+    expect(result.url).toBe('https://a.bilivideo.com/next');
+    expect(result.response.ok).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    fetch.mockReset().mockResolvedValue(new Response(null, { status: 302, headers: { location: '/loop' } }));
+    await expect(fetchBiliTarget('https://a.bilivideo.com/old', {})).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(6);
+  });
+  it('does not extract a BV from an untrusted short-link redirect', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 302, headers: { location: 'https://evil.test/BV1rP411P7S6' } }));
+    expect(await new BiliVideos(async () => '').resolve('https://b23.tv/abc')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('preserves authenticated playback with trusted HTTPS media', async () => {
+    const requests: Array<{ url: URL; cookie: string; range: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const headers = new Headers(init?.headers);
+      requests.push({ url, cookie: headers.get('cookie') ?? '', range: headers.get('range') ?? '' });
+      if (url.pathname.endsWith('/spi')) return Response.json({ code: 0, data: { b_3: 'anonymous-id' } });
+      if (url.pathname.endsWith('/nav')) return Response.json({ code: 0, data: { isLogin: true, mid: 1, wbi_img: { img_url: 'https://i.hdslb.com/aaaa.png', sub_url: 'https://i.hdslb.com/bbbb.png' } } });
+      if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data: { durl: [{ url: 'https://cdn.bilivideo.com/clip' }] } });
+      return new Response('ab', { status: 206 });
+    });
+    const videos = new BiliVideos(async () => 'SESSDATA=fixture');
+    expect(await videos.playUrl('BV1rP411P7S6', 1)).toBe('https://cdn.bilivideo.com/clip');
+    expect(requests.find((request) => request.url.pathname.endsWith('/playurl'))?.cookie).toContain('SESSDATA=fixture');
+    expect(requests.at(-1)).toMatchObject({ cookie: '', range: 'bytes=0-1' });
+  });
+  it('returns unavailable and retries after an initial signing failure', async () => {
+    let fail = true;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/spi')) return Response.json({ code: 0, data: { b_3: 'anon' } });
+      if (path.endsWith('/nav')) return Response.json(fail ? { code: -1 } : { code: -101, data: { wbi_img: { img_url: 'https://i.hdslb.com/aaaa.png', sub_url: 'https://i.hdslb.com/bbbb.png' } } });
+      if (path.endsWith('/type')) return Response.json({ code: 0, data: { result: [] } });
+      return Response.json({ code: 0, data: { durl: [] } });
+    });
+    const videos = new BiliVideos(async () => '');
+    expect(await videos.search('cat')).toBeNull();
+    expect(await videos.playUrl('BV1rP411P7S6', 1)).toBeNull();
+    fail = false;
+    expect(await videos.search('cat')).toEqual({ hits: [] });
+  });
+});

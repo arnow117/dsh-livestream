@@ -14,6 +14,7 @@ import { assertBiliCurrent } from '../shared/biliOperations';
 import { inflateRawSync } from 'node:zlib';
 import { createBiliSession, signWbi, type BiliSession } from '../core/platforms/bilibili/biliApi';
 import { biliImageUrl } from './biliProfile';
+import { fetchBiliTarget } from './biliTarget';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 const TIMEOUT_MS = 10_000;
@@ -140,8 +141,9 @@ export class BiliVideos {
     if (!this.session || cookie !== this.sessionCookie || Date.now() - this.sessionAt > SESSION_TTL_MS) {
       this.sessionCookie = cookie;
       this.sessionAt = Date.now();
-      this.session = createBiliSession(cookie);
-      this.session.catch(() => { this.session = null; });
+      const session = createBiliSession(cookie);
+      this.session = session;
+      session.catch(() => { if (this.session === session) this.session = null; });
     }
     return this.session;
   }
@@ -179,12 +181,11 @@ export class BiliVideos {
   async resolve(text: string): Promise<VideoRef | null> {
     const direct = parseVideoRef(text);
     if (direct) return direct;
-    const short = /(?:https?:\/\/)?b23\.tv\/[\w-]+/.exec(text)?.[0];
+    const short = /(?:^|[\s（(])((?:https?:\/\/)?b23\.tv\/[\w-]+(?:\?[^\s）),，。！]*)?)(?=$|[\s）),，。！])/i.exec(text)?.[1];
     if (!short) return null;
     try {
-      assertBiliCurrent();
-      const res = await fetch(short.startsWith('http') ? short : `https://${short}`, { redirect: 'manual', headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(TIMEOUT_MS) });
-      return parseVideoRef(res.headers.get('location') ?? '');
+      const { url } = await fetchBiliTarget(/^https?:\/\//i.test(short) ? short : `https://${short}`, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+      return parseVideoRef(url);
     } catch {
       return null;
     }
@@ -192,24 +193,26 @@ export class BiliVideos {
 
   async search(query: string, options: { up?: string; order?: VideoOrder; page?: number } = {}): Promise<VideoSearch | null> {
     const page = Math.max(1, Math.floor(options.page ?? 1));
-    if (options.up?.trim()) return this.searchUp(query, options.up.trim(), page);
-    const body = await this.get<{ result?: any[] }>(await this.signed('https://api.bilibili.com/x/web-interface/wbi/search/type', {
-      search_type: 'video', keyword: query, page, order: ORDER[options.order ?? 'relevance'],
-    }));
-    if (body?.code !== 0) return null;
-    const hits = (body.data?.result ?? []).filter((v) => v?.bvid).slice(0, HITS).map((v): VideoHit => ({
-      bvid: v.bvid,
-      title: clean(v.title, 80),
-      up: clean(v.author, 30),
-      durationSec: clockSec(v.duration),
-      views: Number(v.play) || 0,
-      ...(v.pubdate ? { pubdate: Number(v.pubdate) } : {}),
-      ...(clean(v.description) && clean(v.description) !== '-' ? { desc: clean(v.description, 60) } : {}),
-      tags: String(v.tag ?? '').split(',').map((t) => clean(t, 16)).filter(Boolean).slice(0, 6),
-      ...(v.typename ? { category: clean(v.typename, 12) } : {}),
-      ...(biliImageUrl(v.pic) ? { cover: biliImageUrl(v.pic) } : {}),
-    }));
-    return { hits };
+    try {
+      if (options.up?.trim()) return await this.searchUp(query, options.up.trim(), page);
+      const body = await this.get<{ result?: any[] }>(await this.signed('https://api.bilibili.com/x/web-interface/wbi/search/type', {
+        search_type: 'video', keyword: query, page, order: ORDER[options.order ?? 'relevance'],
+      }));
+      if (body?.code !== 0) return null;
+      const hits = (body.data?.result ?? []).filter((v) => v?.bvid).slice(0, HITS).map((v): VideoHit => ({
+        bvid: v.bvid,
+        title: clean(v.title, 80),
+        up: clean(v.author, 30),
+        durationSec: clockSec(v.duration),
+        views: Number(v.play) || 0,
+        ...(v.pubdate ? { pubdate: Number(v.pubdate) } : {}),
+        ...(clean(v.description) && clean(v.description) !== '-' ? { desc: clean(v.description, 60) } : {}),
+        tags: String(v.tag ?? '').split(',').map((t) => clean(t, 16)).filter(Boolean).slice(0, 6),
+        ...(v.typename ? { category: clean(v.typename, 12) } : {}),
+        ...(biliImageUrl(v.pic) ? { cover: biliImageUrl(v.pic) } : {}),
+      }));
+      return { hits };
+    } catch { return null; }
   }
 
   /** 只在一位 UP 主的投稿里找：up 是名字（先搜这个人）或 UID */
@@ -292,22 +295,24 @@ export class BiliVideos {
 
   /** 一个完整 MP4 的地址（html5 播放器用的那种，最高 720p） */
   async playUrl(bvid: string, cid: number): Promise<string | null> {
-    const body = await this.get<{ durl?: Array<{ url?: string; backup_url?: string[] | null }> }>(await this.signed('https://api.bilibili.com/x/player/wbi/playurl', {
-      bvid, cid, qn: 64, fnval: 1, platform: 'html5', high_quality: 1,
-    }));
-    const d = body?.code === 0 ? body.data?.durl?.[0] : undefined;
-    // 有的视频 B 站给了地址、CDN 上却没有网页版文件（404，2026-10 实测）：先探一下，主地址不通试备用的
-    for (const url of [d?.url, ...(d?.backup_url ?? [])].filter((u): u is string => !!u)) {
-      if (await this.reachable(url)) return url;
-    }
-    return null;
+    try {
+      const body = await this.get<{ durl?: Array<{ url?: string; backup_url?: string[] | null }> }>(await this.signed('https://api.bilibili.com/x/player/wbi/playurl', {
+        bvid, cid, qn: 64, fnval: 1, platform: 'html5', high_quality: 1,
+      }));
+      const d = body?.code === 0 ? body.data?.durl?.[0] : undefined;
+      // 有的视频 B 站给了地址、CDN 上却没有网页版文件（404，2026-10 实测）：先探一下，主地址不通试备用的
+      for (const url of [d?.url, ...(d?.backup_url ?? [])].filter((u): u is string => !!u)) {
+        if (await this.reachable(url)) return url;
+      }
+      return null;
+    } catch { return null; }
   }
 
   /** 这个视频地址真的能取到（取头两个字节） */
   private async reachable(url: string): Promise<boolean> {
     try {
       assertBiliCurrent();
-      const res = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Range: 'bytes=0-1' }, signal: AbortSignal.timeout(8_000) });
+      const { response: res } = await fetchBiliTarget(url, { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Range: 'bytes=0-1' }, signal: AbortSignal.timeout(8_000) });
       void res.body?.cancel();
       return res.ok;
     } catch {

@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
  */
 
 const BILIBILI_HOSTS = ['api.bilibili.com', 'b23.tv', 'api.live.bilibili.com'];
-const CDN_URL = 'http://127.0.0.1:1/fixture/clip.mp4';
+const CDN_URL = 'https://fixture.bilivideo.com/clip.mp4';
 
 /** 模拟 B 站的匿名握手、元数据与取源；记录每个请求的 Cookie 以证明零登录凭据。 */
 function bilibiliFixture() {
@@ -419,6 +419,37 @@ describe('rehearsal anonymous bilibili video request (FEAT-022)', () => {
       runtime.updateSettings({ rehearsalVideoEnabled: false });
     }
   }, 20000);
+
+  it('reports signing failures honestly, recovers, and rejects failures from the retired session', async () => {
+    runtime.updateSettings({ rehearsalVideoEnabled: true });
+    const liveAgent = await admitLegacyAgent();
+    const releaseShow = holdShow();
+    runtime.show.goLive(SESSION);
+    const stage = recordStage();
+    const exec = { agent: liveAgent, signal: new AbortController().signal };
+    const search = vi.spyOn(runtime.anonymousVideos, 'search').mockRejectedValueOnce(new Error('nav failed')).mockResolvedValueOnce({ hits: [] });
+    const info = vi.spyOn(runtime.anonymousVideos, 'info').mockResolvedValue({
+      bvid: 'BV1rP411P7S6', aid: 1, title: '样本', up: { mid: '1', name: 'UP' }, pubdate: 0, durationSec: 10,
+      stat: { views: 0, likes: 0, coins: 0, favorites: 0, danmaku: 0, replies: 0 }, desc: '', tags: [], parts: [{ cid: 1, page: 1, title: 'P1', durationSec: 10 }],
+    });
+    const playUrl = vi.spyOn(runtime.anonymousVideos, 'playUrl').mockRejectedValueOnce(new Error('nav failed'));
+    try {
+      expect(await tools.get('search_videos').execute({ query: '猫' }, exec)).toContain('匿名搜索现在不可用');
+      expect(await tools.get('search_videos').execute({ query: '猫' }, exec)).toContain('没搜到');
+      expect(await tools.get('play_video').execute({ video: 'BV1rP411P7S6' }, exec)).toContain('匿名放不了');
+      let reject!: (reason: Error) => void;
+      search.mockImplementationOnce(() => new Promise((_resolve, rejectPromise) => { reject = rejectPromise; }));
+      const pending = tools.get('search_videos').execute({ query: '猫' }, exec);
+      await vi.waitFor(() => expect(reject).toBeTypeOf('function'));
+      runtime.show.goLive('replacement');
+      reject(new Error('late nav failure'));
+      expect(await pending).toContain('本场已经结束或更换了会话');
+      expect(stage.events.filter((event) => event.type === 'media' && event.action === 'play')).toHaveLength(0);
+    } finally {
+      search.mockRestore(); info.mockRestore(); playUrl.mockRestore(); stage.off();
+      runtime.show.endLiveImmediately(); releaseShow(); runtime.updateSettings({ rehearsalVideoEnabled: false });
+    }
+  });
 
   it('AC-02: rejects callers that are not the admitted live agent before any network or stage publish', async () => {
     runtime.updateSettings({ rehearsalVideoEnabled: true });

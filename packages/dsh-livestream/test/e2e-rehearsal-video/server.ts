@@ -24,14 +24,14 @@ const root = resolve(process.cwd());
 if (!root.endsWith('dsh-livestream')) throw new Error('fixture must run from the dsh-livestream package directory');
 const platform = process.env.CASE_PLATFORM === 'bilibili' ? 'bilibili' : 'douyin';
 const mode = process.env.CASE_MODE ?? 'hit';
-const KNOWN_MODES = ['hit', 'empty', 'error', 'off', 'late', 'player-error', 'layout', 'stop-on-air'];
+const KNOWN_MODES = ['hit', 'empty', 'error', 'sign-error', 'off', 'late', 'player-error', 'layout', 'stop-on-air'];
 if (!KNOWN_MODES.includes(mode)) throw new Error(`invalid CASE_MODE: ${mode}`);
 const presetId = platform === 'douyin' ? 'dsh-livestream-douyin' : 'dsh-livestream';
 const switchOn = mode !== 'off';
 const stageBundle = join(process.env.DSH_LIVESTREAM_BUILD_OUT ?? join(root, 'lib'), 'stage.js');
 await readFile(stageBundle); // 舞台页脚本：先 node build.mjs 生成，缺失直接失败
 const clip = new Uint8Array(await readFile(join(root, 'assets', 'local-stage-trial', 'video.webm')));
-const CDN_URL = `http://127.0.0.1:${port}/__cdn/clip.webm`;
+const CDN_URL = 'https://fixture.bilivideo.com/__cdn/clip.webm';
 const SHARED_PORTS = ['3080', '3081', '7390', '8757'];
 
 const evidence = {
@@ -124,6 +124,7 @@ const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 
 function bilibiliResponse(url: URL): Response {
   if (url.pathname === '/x/frontend/finger/spi') return json({ code: 0, data: { b_3: 'fixture-buvid3' } });
   if (url.pathname === '/x/web-interface/nav') {
+    if (mode === 'sign-error') return new Response('unavailable', { status: 503 });
     return json({ code: -101, message: '账号未登录', data: { isLogin: false, wbi_img: { img_url: 'https://i0.hdslb.com/bfs/wbi/aaaa.png', sub_url: 'https://i0.hdslb.com/bfs/wbi/bbbb.png' } } });
   }
   if (url.pathname === '/x/web-interface/view') {

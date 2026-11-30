@@ -464,6 +464,10 @@ export class LiveShow {
   /** 开播：sessionId 是她直播用的会话（控制台刚开好的），身体先推开场 */
   goLive(sessionId: string, gameSessionId?: string, opening?: string): void {
     if (this.onAir && this.brainSession === sessionId && this.gameSession === (gameSessionId ?? null)) return;
+    if (this.onAir) {
+      this.endWatch('replaced');
+      this.player.stop();
+    }
     this.retireSession();
     this.brainSession = sessionId;
     this.gameSession = gameSessionId ?? null;

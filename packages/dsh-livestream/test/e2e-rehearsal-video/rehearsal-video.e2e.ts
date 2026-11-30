@@ -213,7 +213,7 @@ test(`rehearsal journey (${platform}/${mode}) keeps prompts, tools and outbound 
     return;
   }
   await expect.poll(async () => (await read(root)).toolUses.some((use: any) => use.name === 'search_videos'), { timeout: 30000 }).toBe(true);
-  if (mode === 'empty' || mode === 'error') {
+  if (mode === 'empty' || mode === 'error' || mode === 'sign-error') {
     const marker = mode === 'empty' ? '没搜到' : '不可用';
     await expect.poll(async () => (await read(root)).replies.some((reply: string) => reply.includes(marker)), { timeout: 30000 }).toBe(true);
     const result = await read(root);
