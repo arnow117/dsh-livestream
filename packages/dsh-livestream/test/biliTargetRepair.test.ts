@@ -41,10 +41,25 @@ describe('Bilibili URL and initial signing failures', () => {
     await expect(fetchBiliTarget('https://a.bilivideo.com/old', {})).rejects.toThrow();
     expect(fetch).toHaveBeenCalledTimes(6);
   });
-  it('does not extract a BV from an untrusted short-link redirect', async () => {
-    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 302, headers: { location: 'https://evil.test/BV1rP411P7S6' } }));
+  it.each([
+    'https://evil.test/video/BV1rP411P7S6',
+    'http://www.bilibili.com/video/av123456?p=2',
+  ])('rejects the untrusted short-link destination %s', async (location) => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 302, headers: { location } }));
     expect(await new BiliVideos(async () => '').resolve('https://b23.tv/abc')).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ['av123456', { aid: 123456, part: 2 }],
+    ['BV1rP411P7S6', { bvid: 'BV1rP411P7S6', part: 2 }],
+  ])('resolves a canonical %s redirect without loading the video page', async (id, expected) => {
+    const shortLink = 'https://b23.tv/abc';
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (input === shortLink) return new Response(null, { status: 302, headers: { location: `https://www.bilibili.com/video/${id}?p=2` } });
+      throw new Error('Video page unavailable');
+    });
+    expect(await new BiliVideos(async () => '').resolve(shortLink)).toEqual(expected);
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.redirect])).toEqual([[shortLink, 'manual']]);
   });
   it('preserves authenticated playback with trusted HTTPS media', async () => {
     const requests: Array<{ url: URL; cookie: string; range: string }> = [];
@@ -76,6 +91,58 @@ describe('Bilibili URL and initial signing failures', () => {
     expect(await videos.playUrl('BV1rP411P7S6', 1)).toBeNull();
     fail = false;
     expect(await videos.search('cat')).toEqual({ hits: [] });
+  });
+  it('reuses each concurrent search signing session while another initialization is pending', async () => {
+    let releaseFirstNav!: () => void;
+    let releaseSecondSpi!: () => void;
+    const firstNav = new Promise<void>((resolve) => { releaseFirstNav = resolve; });
+    const secondSpi = new Promise<void>((resolve) => { releaseSecondSpi = resolve; });
+    let spiCalls = 0;
+    const navCookies: Array<string | null> = [];
+    const searches: Array<{ keyword: string | null; cookie: string | null }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const cookie = new Headers(init?.headers).get('cookie');
+      if (url.pathname.endsWith('/spi')) {
+        spiCalls += 1;
+        const call = spiCalls;
+        if (call === 2) await secondSpi;
+        if (call > 2) return new Response(null, { status: 503 });
+        return Response.json({ data: { b_3: `session-${call}` } });
+      }
+      if (url.pathname.endsWith('/nav')) {
+        navCookies.push(cookie);
+        if (cookie === 'buvid3=session-1') await firstNav;
+        return Response.json({ code: -101, data: { wbi_img: { img_url: 'https://i.hdslb.com/aaaa.png', sub_url: 'https://i.hdslb.com/bbbb.png' } } });
+      }
+      if (url.pathname.endsWith('/type') && url.searchParams.has('w_rid')) {
+        const keyword = url.searchParams.get('keyword');
+        searches.push({ keyword, cookie });
+        return Response.json({ code: 0, data: { result: [{ bvid: 'BV1rP411P7S6', title: keyword }] } });
+      }
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    });
+    const scope = () => ({ signal: new AbortController().signal, assertCurrent() {} });
+    const videos = new BiliVideos(async () => '');
+    const first = videos.search('first', {}, scope());
+    let second: ReturnType<BiliVideos['search']> | undefined;
+    try {
+      await vi.waitFor(() => expect(navCookies).toEqual(['buvid3=session-1']));
+      second = videos.search('second', {}, scope());
+      await vi.waitFor(() => expect(spiCalls).toBe(2));
+      releaseFirstNav();
+      expect(await first).toMatchObject({ hits: [{ title: 'first' }] });
+      expect(spiCalls).toBe(2);
+      expect(searches).toEqual([{ keyword: 'first', cookie: 'buvid3=session-1' }]);
+      releaseSecondSpi();
+      expect(await second).toMatchObject({ hits: [{ title: 'second' }] });
+      expect(searches.at(-1)).toEqual({ keyword: 'second', cookie: 'buvid3=session-2' });
+      expect(spiCalls).toBe(2);
+    } finally {
+      releaseFirstNav();
+      releaseSecondSpi();
+      await Promise.all([first, second]);
+    }
   });
 });
 
