@@ -23,7 +23,7 @@ import type { AssetType } from '../shared/stageDesign';
 import type { StageEvent } from '../stage/protocol';
 import type { Packs } from './packs';
 import type { Stage } from './stage';
-import { fetchBiliTarget } from './biliTarget';
+import { biliCdnTarget, fetchBiliTarget } from '../shared/biliTarget';
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -364,7 +364,7 @@ export class StageServer {
           ...(req.headers.range ? { Range: req.headers.range } : {}),
         },
         signal: abort.signal,
-      }));
+      }, biliCdnTarget));
     } catch (err) {
       if (!abort.signal.aborted) this.options.log?.('warn', `视频取不到：${(err as Error).message}`);
       if (!res.headersSent) res.writeHead(502);

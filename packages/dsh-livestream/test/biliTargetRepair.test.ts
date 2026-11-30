@@ -3,7 +3,7 @@ import { get } from 'node:http';
 import { StageServer } from '../src/body/server';
 import { Stage } from '../src/body/stage';
 import { BiliVideos } from '../src/body/biliVideo';
-import { fetchBiliTarget, trustedBiliTarget } from '../src/body/biliTarget';
+import { biliApiHost, biliCdnTarget, fetchBiliTarget, trustedBiliTarget } from '../src/shared/biliTarget';
 
 afterEach(() => vi.restoreAllMocks());
 describe('Bilibili URL and initial signing failures', () => {
@@ -76,5 +76,53 @@ describe('Bilibili URL and initial signing failures', () => {
     expect(await videos.playUrl('BV1rP411P7S6', 1)).toBeNull();
     fail = false;
     expect(await videos.search('cat')).toEqual({ hits: [] });
+  });
+});
+
+describe('anonymous video request policy', () => {
+  it('keeps API and CDN redirects in their respective target classes', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 302, headers: { location: 'https://cdn.bilivideo.com/next' } }));
+    await expect(fetchBiliTarget('https://api.bilibili.com/start', {}, biliApiHost('api.bilibili.com'))).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockClear().mockResolvedValue(new Response(null, { status: 302, headers: { location: 'https://api.bilibili.com/next' } }));
+    await expect(fetchBiliTarget('https://cdn.bilivideo.com/start', {}, biliCdnTarget)).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves API request headers across permitted redirects and returns unavailable on rejected redirects', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/spi')) return Response.json({ data: { b_3: 'anon' } });
+      if (url.pathname.endsWith('/nav')) return Response.json({ data: { wbi_img: { img_url: 'https://i.hdslb.com/aaaa.png', sub_url: 'https://i.hdslb.com/bbbb.png' } } });
+      if (url.pathname.endsWith('/type')) return new Response(null, { status: 302, headers: { location: '/search-next' } });
+      if (url.pathname === '/search-next') {
+        expect(new Headers(init?.headers).get('cookie')).toContain('buvid3=anon');
+        return new Response(null, { status: 302, headers: { location: 'https://cdn.bilivideo.com/not-api' } });
+      }
+      throw new Error('unexpected request');
+    });
+    expect(await new BiliVideos(async () => '').search('cat')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(fetch.mock.calls.every(([, init]) => init?.redirect === 'manual')).toBe(true);
+  });
+  it('checks initialization, signed search, metadata and playback requests without implicit redirects', async () => {
+    const requests: Array<{ url: URL; redirect: RequestRedirect | undefined }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      requests.push({ url, redirect: init?.redirect });
+      if (url.pathname.endsWith('/spi')) return Response.json({ code: 0, data: { b_3: 'anon' } });
+      if (url.pathname.endsWith('/nav')) return Response.json({ code: -101, data: { wbi_img: { img_url: 'https://i.hdslb.com/aaaa.png', sub_url: 'https://i.hdslb.com/bbbb.png' } } });
+      if (url.pathname.endsWith('/type')) return Response.json({ code: 0, data: { result: [] } });
+      if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { bvid: 'BV1rP411P7S6', pages: [{ cid: 1, page: 1 }] } });
+      if (url.pathname.endsWith('/tags')) return Response.json({ code: 0, data: [] });
+      if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data: { durl: [{ url: 'https://cdn.bilivideo.com/clip' }] } });
+      return new Response('ab', { status: 206 });
+    });
+    const videos = new BiliVideos(async () => '');
+    expect(await videos.search('cat')).toEqual({ hits: [] });
+    expect((await videos.info({ bvid: 'BV1rP411P7S6' }))?.bvid).toBe('BV1rP411P7S6');
+    expect(await videos.playUrl('BV1rP411P7S6', 1)).toBe('https://cdn.bilivideo.com/clip');
+    expect(requests.map(({ url }) => url.pathname)).toEqual(expect.arrayContaining(['/x/frontend/finger/spi', '/x/web-interface/nav', '/x/web-interface/wbi/search/type', '/x/web-interface/view', '/x/tag/archive/tags', '/x/player/wbi/playurl', '/clip']));
+    expect(requests.filter(({ url, redirect }) => url.protocol !== 'https:' || redirect !== 'manual' || (url.pathname === '/clip' ? url.hostname !== 'cdn.bilivideo.com' : url.hostname !== 'api.bilibili.com'))).toEqual([]);
   });
 });

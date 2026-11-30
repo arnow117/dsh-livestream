@@ -9,6 +9,7 @@
 
 import crypto from 'crypto';
 import { assertBiliCurrent } from '../../../shared/biliOperations';
+import { biliApiHost, fetchBiliTarget } from '../../../shared/biliTarget';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const TIMEOUT_MS = 10_000;
@@ -46,7 +47,8 @@ export interface DanmuServer {
 
 async function getJson<T>(url: string, cookie?: string): Promise<T> {
   assertBiliCurrent();
-  const res = await fetch(url, {
+  const host = new URL(url).hostname === 'api.live.bilibili.com' ? 'api.live.bilibili.com' : 'api.bilibili.com';
+  const { response: res } = await fetchBiliTarget(url, {
     headers: {
       'User-Agent': UA,
       Referer: 'https://live.bilibili.com/',
@@ -54,7 +56,7 @@ async function getJson<T>(url: string, cookie?: string): Promise<T> {
       ...(cookie ? { Cookie: cookie } : {}),
     },
     signal: AbortSignal.timeout(TIMEOUT_MS),
-  });
+  }, biliApiHost(host));
   if (!res.ok) throw new Error(`HTTP ${res.status} ${new URL(url).pathname}`);
   return (await res.json()) as T;
 }

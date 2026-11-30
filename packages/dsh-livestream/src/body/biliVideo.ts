@@ -14,7 +14,7 @@ import { assertBiliCurrent } from '../shared/biliOperations';
 import { inflateRawSync } from 'node:zlib';
 import { createBiliSession, signWbi, type BiliSession } from '../core/platforms/bilibili/biliApi';
 import { biliImageUrl } from './biliProfile';
-import { fetchBiliTarget } from './biliTarget';
+import { biliApiHost, biliCdnTarget, fetchBiliTarget } from '../shared/biliTarget';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 const TIMEOUT_MS = 10_000;
@@ -157,7 +157,7 @@ export class BiliVideos {
       try {
         const headers = { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Cookie: (await this.auth()).cookie };
         assertBiliCurrent();
-        const res = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
+        const { response: res } = await fetchBiliTarget(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) }, biliApiHost('api.bilibili.com'));
         if (!res.ok) return null;
         return (await res.json()) as { code: number; message?: string; data?: T };
       } catch {
@@ -284,7 +284,7 @@ export class BiliVideos {
     try {
       const url = pick.subtitle_url.startsWith('//') ? `https:${pick.subtitle_url}` : pick.subtitle_url.replace(/^http:/, 'https:');
       assertBiliCurrent();
-      const res = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+      const { response: res } = await fetchBiliTarget(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(TIMEOUT_MS) }, biliCdnTarget);
       const json = (await res.json()) as { body?: Array<{ from?: number; to?: number; content?: string }> };
       const lines = (json.body ?? []).map((l) => ({ from: Number(l.from) || 0, to: Number(l.to) || 0, text: clean(l.content, 200) })).filter((l) => l.text);
       return lines.length ? { kind: isAi(pick) ? 'ai' : 'human', lang: clean(pick.lan_doc, 12), lines } : null;
@@ -312,7 +312,7 @@ export class BiliVideos {
   private async reachable(url: string): Promise<boolean> {
     try {
       assertBiliCurrent();
-      const { response: res } = await fetchBiliTarget(url, { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Range: 'bytes=0-1' }, signal: AbortSignal.timeout(8_000) });
+      const { response: res } = await fetchBiliTarget(url, { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Range: 'bytes=0-1' }, signal: AbortSignal.timeout(8_000) }, biliCdnTarget);
       void res.body?.cancel();
       return res.ok;
     } catch {
@@ -325,10 +325,10 @@ export class BiliVideos {
     try {
       const session = await this.auth();
       assertBiliCurrent();
-      const res = await fetch(`https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`, {
+      const { response: res } = await fetchBiliTarget(`https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`, {
         headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Cookie: session.cookie },
         signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+      }, biliApiHost('api.bilibili.com'));
       if (!res.ok) return [];
       const buf = Buffer.from(await res.arrayBuffer());
       let xml: string;
