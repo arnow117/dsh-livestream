@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈。填写前请先看 [FEEDBACK.md](../blob/release/alpha-public/release/pipeline/FEEDBACK.md)。
+        感谢反馈。填写前请先看 [FEEDBACK.md](https://github.com/arnow117/dsh-livestream/blob/release/alpha-public/release/pipeline/FEEDBACK.md)。
         请勿在 Issue 中粘贴令牌、URL 里的 token 或个人敏感信息。
   - type: input
     id: release-id

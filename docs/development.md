@@ -31,7 +31,7 @@
 | Go helper | 在 httpHelper 模块按变更选择合成/loopback 测试；生产 helper 与 test-only fixture 的运行权限不同 |
 | Web | e2e 配置各自选择旅程；默认 test:e2e 不等于运行全部查询、会话、公屏配置 |
 | 差分覆盖 | test/coverage-diff.mjs 按明确基线和同版报告检查；普通 coverage 默认目录不是所有 Feature 的最终报告 |
-| 临时目录 | macOS 默认 `TMPDIR`（`/var/folders/...`）位于 `/var` 符号链接之下，路径别名守卫（`realpathSync` 比对）会拒绝全部临时目录 fixture，表现为批量「不可安全使用 / Unsafe source file」失败。运行 vitest 前改用物理目录：`TMPDIR=$(mktemp -d /private/tmp/XXXXXX)`（Verified：物理 TMPDIR 下 954 项全过，默认 TMPDIR 下 43 项环境性失败） |
+| 临时目录 | macOS 默认 `TMPDIR`（`/var/folders/...`）位于 `/var` 符号链接之下，路径别名守卫（`realpathSync` 比对）会拒绝全部临时目录 fixture，表现为批量「不可安全使用 / Unsafe source file」失败。运行 vitest 前改用物理目录：`TMPDIR=$(mktemp -d /private/tmp/XXXXXX)`（Verified：物理 TMPDIR 下 945 项通过、9 项跳过、0 项失败，默认 TMPDIR 下 43 项环境性失败） |
 
 完整 publicChat config 的发现集合与 [fixture-runner.cjs](../packages/dsh-livestream/test/publicChat/fixture-runner.cjs) 的 21-file 选择不同。候选布局、固定浏览器、source/built 和完整隔离流程直接见 [FIXTURE-CHECK](../packages/dsh-livestream/test/publicChat/FIXTURE-CHECK.md)，这里不复制其执行配方。
 
