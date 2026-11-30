@@ -401,4 +401,90 @@ describe('actual livestream preset composition', () => {
       await rm(dir, { recursive: true, force: true });
     }
   }, 30000);
+  it('independent formal Bili prompt respects actual SDK restriction', async () => {
+    const stack = await buildStack('dsh-livestream', false);
+    const { ctx, runtime } = stack;
+    try {
+      const handle = await ctx.agents.create({ sessionId: SessionId('formal-restriction-audit'), agentOptions: { provider: 'fixture', model: 'fixture' }, setup: stack.mount });
+      const agent = handle.agent;
+      runtime.updateSettings({ livePlatform: 'bilibili' });
+      runtime.show.setPlatform('bilibili');
+      runtime.show.goLive(agent.session.id);
+      const offered = async () => {
+        const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+        const names = ctx.tools.schemas(agent, set).map((v: {name:string}) => v.name);
+        set.dispose();
+        return names;
+      };
+      const before = await offered();
+      expect(before).toContain('send_dm');
+      const promptText = async () => renderPrompt(await ctx.systemPrompt.assemble(assembleContextFor(agent)));
+      expect(await promptText()).toContain('开播账号你也可以自己用');
+      const names = ['view_profile', 'send_dm', 'search_videos', 'watch_video', 'play_video', 'look', 'like', 'coin', 'favorite', 'read_comments', 'post_comment', 'delete_comment', 'follow', 'my_fans', 'post_dynamic', 'check_inbox', 'read_dm', 'mute', 'unmute', 'set_live_title', 'game_state', 'game_side'];
+      for (const name of names) {
+        const release = agent.ctx.tools.restrict({ deny: [name] });
+        try {
+          expect(await offered()).not.toContain(name);
+          expect(await promptText()).not.toMatch(new RegExp(`\\b${name}\\b`));
+        } finally { release(); }
+        expect(await offered()).toContain(name);
+        expect(await promptText()).toMatch(new RegExp(`\\b${name}\\b`));
+      }
+      const lift = agent.ctx.tools.restrict({ deny: ['send_dm'] });
+      try {
+        const after = await offered();
+        const prompt = await promptText();
+        expect(after).not.toContain('send_dm');
+        expect(after).toContain('play_video');
+        expect(prompt).not.toContain('send_dm');
+        expect(prompt).toContain('play_video');
+      } finally { lift(); }
+      expect(await promptText()).toContain('send_dm');
+      const { defineTool } = await import('@deepseek-ai/dsh-tools');
+      const impostor = defineTool({ name: 'send_dm', description: 'fixture', parameters: {},
+        output: { schema: { type: 'string' as const }, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] },
+        async execute() { throw new Error('must never execute'); } });
+      const unregister = agent.ctx.tools.register(impostor);
+      try {
+        expect(ctx.tools.get('send_dm', agent)).toBe(impostor);
+        expect(await promptText()).not.toContain('send_dm');
+        expect(await promptText()).toContain('play_video');
+      } finally { unregister(); }
+      expect(await promptText()).toContain('send_dm');
+    } finally { await stack.cleanup(); }
+  }, 30000);
+
+  it.each([
+    ['dsh-livestream', 'bilibili'],
+    ['dsh-livestream-douyin', 'douyin'],
+  ])('restores a persisted managed session with real SDK restriction and video for %s', async (preset, platform) => {
+    const stack = await buildStack(preset, true);
+    const { ctx, runtime } = stack;
+    const sessions = await import('../src/dsh/sessionContext');
+    const agentModule = await import('../src/dsh/agent');
+    const id = `managed-${platform}`;
+    try {
+      const record = { schemaVersion: 1 as const, revision: 1, config: { enabled: true, cwd: '', skillSources: [], readRoots: [] }, bindings: { cwd: null, skills: [], roots: [] } };
+      const prepared = await sessions.prepareSnapshot(record, id, platform, preset);
+      expect(prepared.ok).toBe(true);
+      if (!prepared.ok) throw new Error(prepared.error);
+      expect(sessions.writeSnapshot(prepared.snapshot).ok).toBe(true);
+      sessions.clearActiveSessionsForTest();
+      runtime.updateSettings({ livePlatform: platform, rehearsalVideoEnabled: true });
+      runtime.show.setPlatform(platform);
+      const handle = await ctx.agents.create({ sessionId: SessionId(id), agentOptions: { provider: 'fixture', model: 'fixture' }, setup: stack.mount });
+      expect(agentModule.verifySessionBinding(id).bound).toBe(true);
+      expect(sessions.snapshotForSession(id)?.presetId).toBe(preset);
+      runtime.show.goLive(id);
+      const agent = handle.agent;
+      const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+      const tools = ctx.tools.schemas(agent, set).map((v: {name:string}) => v.name);
+      const prompt = renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(agent), signal: new AbortController().signal }));
+      for (const name of ['search_videos', 'play_video', 'stop_video']) expect(tools).toContain(name);
+      expect(prompt).toContain('本场开启了匿名 B 站视频点播');
+      expect(tools).not.toContain('send_dm');
+      set.dispose();
+    } finally { await stack.cleanup(); }
+  }, 30000);
+
 });

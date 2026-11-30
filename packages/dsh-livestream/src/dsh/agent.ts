@@ -439,7 +439,7 @@ const NO_EXTERNAL_REPLY = '没有账号操作、其他对外发言、视频、�
 /**
  * FEAT-022 返修（提示/能力契约收敛）：正式 B 站场的能力说明原文（原 cordis.patch.yml 预设正文里的
  * 能力句）。能力句不再静态写进预设正文——预设正文只留 {{dsh_live_capabilities}} 占位，由本插件按
- * 当轮可信判定展开：正式 B 站场逐字给出这里的原文（能力确实已注册），本机彩排只说明匿名点播或
+ * 当轮可信判定展开：正式 B 站场全部工具可信可用时保留原文，否则逐项说明可用工具；本机彩排只说明匿名点播或
  * 如实说明未开启，绝不写入未注册的账号/私信/详情字幕/游戏工具。
  */
 const FORMAL_BILI_CAPABILITIES = [
@@ -450,6 +450,45 @@ const FORMAL_BILI_CAPABILITIES = [
   '开播账号你也可以自己用：点赞（like）、投币（coin）、收藏（favorite）、看评论区和发评论（read_comments、post_comment、delete_comment）、关注（follow、my_fans）、发动态（post_dynamic）、看私信（check_inbox、read_dm），直播间里还能禁言（mute、unmute）、改标题（set_live_title）。这些都是用这个 B 站账号做的：评论公开挂在视频下面，谁都看得到；私信只有对方看得到。',
   '直播里也可以玩游戏，游戏画面在舞台上，观众看着你玩；游戏里的操作和顺口的解说一直在后台进行，这里你回直播间的事。开着游戏时，发给你的每件事里写着你在游戏里现在怎样（几秒前的）；要细节（完整背包、刚发生了什么）用 game_state 查。直播间这边看不到画面：没写、没查到的就是不知道。观众问游戏里的事，弄清楚了自己回。观众或主人想让你在游戏里做什么、或者你要答应游戏里的事，用 game_side 交给游戏里的你：他们的原话会一起交过去，由游戏里的你点名回他、再去做；从调 game_side 的那条消息起，这一轮你写的话都不会念出来（调之前写的会念）。',
 ].join('\n');
+
+/** 正式场逐工具核对本实例 definition 以及 SDK 的当前限制；不可核实时不宣称能力。 */
+const FORMAL_BILI_TOOL_TEXT: Record<string, string> = {
+  view_profile: '可以用 view_profile 查看观众公开主页。',
+  send_dm: '可以用 send_dm 使用开播账号发送私信。',
+  search_videos: '可以用 search_videos 搜索 B 站视频。',
+  watch_video: '可以用 watch_video 查看视频详情和字幕。',
+  play_video: '可以用 play_video 在舞台播放视频。',
+  look: '可以用 look 查看直播画面。',
+  like: '可以用 like 点赞。', coin: '可以用 coin 投币。', favorite: '可以用 favorite 收藏。',
+  read_comments: '可以用 read_comments 查看评论。', post_comment: '可以用 post_comment 公开发评论。',
+  delete_comment: '可以用 delete_comment 删除评论。', follow: '可以用 follow 关注。',
+  my_fans: '可以用 my_fans 查看粉丝。', post_dynamic: '可以用 post_dynamic 发布动态。',
+  check_inbox: '可以用 check_inbox 查看私信列表。', read_dm: '可以用 read_dm 读取私信。',
+  mute: '可以用 mute 禁言。', unmute: '可以用 unmute 解除禁言。',
+  set_live_title: '可以用 set_live_title 修改直播间标题。',
+  game_state: '可以用 game_state 查询游戏状态；查不到的就是不知道。',
+  game_side: '观众或主人提出游戏操作时，可以用 game_side 交给游戏里的你；调用后的本轮文字不会念出。',
+};
+
+function formalBiliCapabilities(agent: any): string {
+  const sessionId = agent?.session?.id;
+  const state = sessionId && owningStateOf(sessionId);
+  if (!state || sessionRestrictionFailed(sessionId)) return '';
+  try {
+    const chain = fullChainRegistrations(agent.ctx, agent);
+    if (!chain) return '';
+    const available = Object.entries(FORMAL_BILI_TOOL_TEXT).filter(([name]) => {
+      const trusted = state.trustedTools.get(name);
+      return trusted && chain.get(name)?.definition === trusted
+        && agent.ctx.tools.get(name, agent) === trusted
+        && agent.ctx.tools.executable(name, agent) === trusted;
+    });
+    return available.length === Object.keys(FORMAL_BILI_TOOL_TEXT).length
+      ? FORMAL_BILI_CAPABILITIES : available.map(([, text]) => text).join('\n');
+  } catch {
+    return '';
+  }
+}
 
 /** 本机彩排点播开启（可信判定通过）时的人设能力说明：只有匿名三件套，其余如实说没有。 */
 const REHEARSAL_VIDEO_PERSONA_ON = '本场开启了匿名 B 站视频点播（只读公开视频）：用 search_videos 搜、play_video 放到舞台、stop_video 停；'
@@ -1030,10 +1069,10 @@ function applyWithWeather(ctx: AgentContext, source: typeof weatherSource, confi
   }), 'dsh-livestream base persona variable');
 
   // FEAT-022 返修：B 站预设正文的能力占位按当轮可信判定展开——平台人设、能力提示与实际工具准入
-  // 共用同一份判定。正式 B 站场给出原文能力句（工具确实已注册）；本机彩排或平台不匹配时只说明
+  // 共用同一份判定。正式 B 站场逐项核对可信定义与 SDK 限制；本机彩排或平台不匹配时只说明
   // 匿名点播（可信判定通过）或如实说明未开启，绝不写入未注册的账号/私信/详情字幕/游戏工具。
   ctx.effect(() => ctx.systemPrompt.variable('dsh_live_capabilities', (context: AssembleContext) => {
-    if (settings.livePlatform === 'bilibili' && !localRehearsal) return FORMAL_BILI_CAPABILITIES;
+    if (settings.livePlatform === 'bilibili' && !localRehearsal) return formalBiliCapabilities(context.agent);
     const agent = context.agent;
     const sessionId: string | undefined = agent?.session?.id;
     if (!sessionId) return REHEARSAL_PERSONA_OFF;
