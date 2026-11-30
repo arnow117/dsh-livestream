@@ -159,6 +159,48 @@ describe('rehearsal anonymous bilibili video request (FEAT-022)', () => {
     return { events, off };
   };
 
+  it('retires a pending fingerprint on direct replacement and allows the new show to search', async () => {
+    runtime.updateSettings({ rehearsalVideoEnabled: true });
+    const oldAgent = await admitLegacyAgent();
+    const releaseShow = holdShow();
+    runtime.show.goLive(SESSION);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const paths: string[] = [];
+    let first = true;
+    let oldSignal: AbortSignal | null = null;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      paths.push(path);
+      if (path.endsWith('/spi')) {
+        if (first) { first = false; oldSignal = init?.signal as AbortSignal; await held; }
+        return Response.json({ data: { b_3: 'fixture' } });
+      }
+      if (path.endsWith('/nav')) return Response.json({ data: { wbi_img: { img_url: 'https://i.hdslb.com/a.png', sub_url: 'https://i.hdslb.com/b.png' } } });
+      return Response.json({ code: 0, data: { result: [] } });
+    });
+    try {
+      const old = tools.get('search_videos').execute({ query: '旧场' }, { agent: oldAgent, signal: new AbortController().signal });
+      await vi.waitFor(() => expect(paths).toEqual(['/x/frontend/finger/spi']));
+      runtime.show.goLive('replacement');
+      expect(oldSignal?.aborted).toBe(true);
+      const newAgent = await admitLegacyAgent('replacement');
+      const next = await tools.get('search_videos').execute({ query: '新场' }, { agent: newAgent, signal: new AbortController().signal });
+      expect(next).toContain('没搜到');
+      release();
+      expect(await old).toContain('本场已经结束或更换了会话');
+      expect(paths.filter((path) => path.endsWith('/spi'))).toHaveLength(2);
+      expect(paths.filter((path) => path.endsWith('/nav'))).toHaveLength(1);
+      expect(paths.filter((path) => path.endsWith('/type'))).toHaveLength(1);
+    } finally {
+      release();
+      fetch.mockRestore();
+      runtime.show.endLiveImmediately();
+      releaseShow();
+      runtime.updateSettings({ rehearsalVideoEnabled: false });
+    }
+  });
+
   it('AC-01: ships the switch default-off, persisted and readable back through the owner route', async () => {
     expect(runtime.settings.rehearsalVideoEnabled).toBe(false);
     const saved = JSON.parse(await readFile(join(dir, 'dsh-livestream', 'settings.json'), 'utf8')) as { rehearsalVideoEnabled?: unknown };

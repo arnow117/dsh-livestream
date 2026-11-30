@@ -215,6 +215,7 @@ export class LiveShow {
   private brain: BrainState = 'off';
   private brainSession: string | null = null;
   private sessionGeneration = 0;
+  private sessionAbort = new AbortController();
   private sessionIdentity = 0;
   /**
    * 游戏线：另一个会话里的她，专门玩游戏（直播线回直播间，两边的请求同时跑、互不等待）。
@@ -441,6 +442,8 @@ export class LiveShow {
   }
 
   private invalidateSession(keepSession: boolean): void {
+    this.sessionAbort.abort();
+    this.sessionAbort = new AbortController();
     const keepEnding = keepSession && this.ending;
     const endingInFlight = keepEnding && this.endingPushIdentity === this.sessionIdentity;
     this.sessionGeneration++;
@@ -1120,6 +1123,10 @@ export class LiveShow {
 
   get currentSessionGeneration(): number {
     return this.sessionIdentity;
+  }
+
+  get currentSessionSignal(): AbortSignal {
+    return this.sessionAbort.signal;
   }
 
   /**

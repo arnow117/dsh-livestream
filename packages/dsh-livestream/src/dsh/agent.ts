@@ -1355,11 +1355,12 @@ function applyWithWeather(ctx: AgentContext, source: typeof weatherSource, confi
           const generation = show.currentSessionGeneration;
           const alive = (): boolean => show.currentSessionGeneration === generation && caller(exec, 'search_videos', searchDefinition);
           if (!alive()) return off;
+          const scope = { signal: AbortSignal.any([exec.signal, show.currentSessionSignal]), assertCurrent: () => { if (!alive()) throw new Error('本场已结束'); } };
           const lease = beginBiliOperation();
           try {
             return await inBiliOperation(lease, async () => {
               show.toolCall('search_videos', `「${query.slice(0, 16)}」`, `在搜视频：${query}`);
-              const result = await anonymousVideos.search(query).catch(() => null);
+              const result = await anonymousVideos.search(query, {}, scope).catch(() => null);
               if (!alive()) return closed();
               lease.assertCurrent();
               if (!result) return '匿名搜索现在不可用（可能被限流或网络问题）：可以直接给我 BV 号、av 号或视频链接来点播。';
@@ -1390,13 +1391,14 @@ function applyWithWeather(ctx: AgentContext, source: typeof weatherSource, confi
           const generation = show.currentSessionGeneration;
           const alive = (): boolean => show.currentSessionGeneration === generation && caller(exec, 'play_video', playDefinition);
           if (!alive()) return off;
+          const scope = { signal: AbortSignal.any([exec.signal, show.currentSessionSignal]), assertCurrent: () => { if (!alive()) throw new Error('本场已结束'); } };
           const lease = beginBiliOperation();
           try {
             return await inBiliOperation(lease, async () => {
-              const ref = await anonymousVideos.resolve(String(args?.video ?? '').trim());
+              const ref = await anonymousVideos.resolve(String(args?.video ?? '').trim(), scope);
               if (!alive()) return closed();
               if (!ref) return '没认出这个视频：video 填 BV 号、av 号或视频链接。';
-              const info = await anonymousVideos.info(ref);
+              const info = await anonymousVideos.info(ref, scope);
               if (!alive()) return closed();
               if (!info) return `${ref.bvid ?? `av${ref.aid}`} 打不开：可能没有这个视频、被删了，或者 B 站没返回。检查一下号码，或者换一个。`;
               const page = Math.floor(Number(args?.part) || ref.part || 1);
@@ -1404,7 +1406,7 @@ function applyWithWeather(ctx: AgentContext, source: typeof weatherSource, confi
               if (!part) return `「${info.title}」只有 ${info.parts.length} P，没有 P${page}。`;
               const window = playbackWindow(info, part, args?.from, args?.seconds);
               if (typeof window === 'string') return window;
-              const url = await anonymousVideos.playUrl(info.bvid, part.cid).catch(() => null);
+              const url = await anonymousVideos.playUrl(info.bvid, part.cid, scope).catch(() => null);
               if (!alive()) return closed(info.title);
               lease.assertCurrent();
               if (!url) return `「${info.title}」现在匿名放不了（B 站没给能用的公开播放地址），换一个吧。`;

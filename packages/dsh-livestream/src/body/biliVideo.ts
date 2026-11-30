@@ -14,7 +14,7 @@ import { assertBiliCurrent } from '../shared/biliOperations';
 import { inflateRawSync } from 'node:zlib';
 import { createBiliSession, signWbi, type BiliSession } from '../core/platforms/bilibili/biliApi';
 import { biliImageUrl } from './biliProfile';
-import { biliApiHost, biliCdnTarget, fetchBiliTarget } from '../shared/biliTarget';
+import { biliApiHost, biliCdnTarget, checkBiliScope, fetchBiliTarget, type BiliRequestScope } from '../shared/biliTarget';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 const TIMEOUT_MS = 10_000;
@@ -132,32 +132,41 @@ export class BiliVideos {
   private session: Promise<BiliSession> | null = null;
   private sessionAt = 0;
   private sessionCookie = '';
+  private sessionScope: BiliRequestScope | undefined;
+  private sessionReady = false;
   private tail: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly cookie: () => Promise<string>) {}
 
-  private async auth(): Promise<BiliSession> {
+  private async auth(scope?: BiliRequestScope): Promise<BiliSession> {
+    checkBiliScope(scope);
     const cookie = await this.cookie();
-    if (!this.session || cookie !== this.sessionCookie || Date.now() - this.sessionAt > SESSION_TTL_MS) {
+    checkBiliScope(scope);
+    if (!this.session || cookie !== this.sessionCookie || Date.now() - this.sessionAt > SESSION_TTL_MS || (!this.sessionReady && this.sessionScope !== scope)) {
       this.sessionCookie = cookie;
       this.sessionAt = Date.now();
-      const session = createBiliSession(cookie);
+      this.sessionScope = scope;
+      this.sessionReady = false;
+      const session = createBiliSession(cookie, scope);
       this.session = session;
-      session.catch(() => { if (this.session === session) this.session = null; });
+      session.then(() => { if (this.session === session) this.sessionReady = true; }, () => { if (this.session === session) this.session = null; });
     }
-    return this.session;
+    const session = await this.session;
+    checkBiliScope(scope);
+    return session;
   }
 
   /**
    * 一次一个：她同时调好几个工具时也排着队发。都带 Cookie：不要登录的接口不带 Cookie 时
    * 会随机被风控 412（实测 recArchivesByKeywords 同样的请求时好时坏，带上就一直正常）
    */
-  private get<T>(url: string): Promise<{ code: number; message?: string; data?: T } | null> {
+  private get<T>(url: string, scope?: BiliRequestScope): Promise<{ code: number; message?: string; data?: T } | null> {
     const run = async () => {
       try {
-        const headers = { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Cookie: (await this.auth()).cookie };
-        assertBiliCurrent();
-        const { response: res } = await fetchBiliTarget(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) }, biliApiHost('api.bilibili.com'));
+        checkBiliScope(scope);
+        const headers = { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Cookie: (await this.auth(scope)).cookie };
+        checkBiliScope(scope);
+        const { response: res } = await fetchBiliTarget(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) }, biliApiHost('api.bilibili.com'), { scope });
         if (!res.ok) return null;
         return (await res.json()) as { code: number; message?: string; data?: T };
       } catch {
@@ -169,8 +178,10 @@ export class BiliVideos {
     return turn;
   }
 
-  private async signed(base: string, params: Record<string, string | number>): Promise<string> {
-    return `${base}?${signWbi(params, (await this.auth()).mixinKey)}`;
+  private async signed(base: string, params: Record<string, string | number>, scope?: BiliRequestScope): Promise<string> {
+    const session = await this.auth(scope);
+    checkBiliScope(scope);
+    return `${base}?${signWbi(params, session.mixinKey)}`;
   }
 
   async loggedIn(): Promise<boolean> {
@@ -178,26 +189,33 @@ export class BiliVideos {
   }
 
   /** b23.tv 短链 → 真地址里的 BV 号 */
-  async resolve(text: string): Promise<VideoRef | null> {
+  async resolve(text: string, scope?: BiliRequestScope): Promise<VideoRef | null> {
+    checkBiliScope(scope);
     const direct = parseVideoRef(text);
     if (direct) return direct;
     const short = /(?:^|[\s（(])((?:https?:\/\/)?b23\.tv\/[\w-]+(?:\?[^\s）),，。！]*)?)(?=$|[\s）),，。！])/i.exec(text)?.[1];
     if (!short) return null;
     try {
-      const { url } = await fetchBiliTarget(/^https?:\/\//i.test(short) ? short : `https://${short}`, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+      const { url } = await fetchBiliTarget(/^https?:\/\//i.test(short) ? short : `https://${short}`, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(TIMEOUT_MS) }, undefined, {
+        scope,
+        stopAt: (target) => {
+          const parsed = new URL(target);
+          return (parsed.hostname === 'www.bilibili.com' || parsed.hostname === 'bilibili.com') && /^\/video\/BV[0-9A-Za-z]{10}\/?$/.test(parsed.pathname);
+        },
+      });
       return parseVideoRef(url);
     } catch {
       return null;
     }
   }
 
-  async search(query: string, options: { up?: string; order?: VideoOrder; page?: number } = {}): Promise<VideoSearch | null> {
+  async search(query: string, options: { up?: string; order?: VideoOrder; page?: number } = {}, scope?: BiliRequestScope): Promise<VideoSearch | null> {
     const page = Math.max(1, Math.floor(options.page ?? 1));
     try {
-      if (options.up?.trim()) return await this.searchUp(query, options.up.trim(), page);
+      if (options.up?.trim()) return await this.searchUp(query, options.up.trim(), page, scope);
       const body = await this.get<{ result?: any[] }>(await this.signed('https://api.bilibili.com/x/web-interface/wbi/search/type', {
         search_type: 'video', keyword: query, page, order: ORDER[options.order ?? 'relevance'],
-      }));
+      }, scope), scope);
       if (body?.code !== 0) return null;
       const hits = (body.data?.result ?? []).filter((v) => v?.bvid).slice(0, HITS).map((v): VideoHit => ({
         bvid: v.bvid,
@@ -216,12 +234,12 @@ export class BiliVideos {
   }
 
   /** 只在一位 UP 主的投稿里找：up 是名字（先搜这个人）或 UID */
-  private async searchUp(query: string, up: string, page: number): Promise<VideoSearch | null> {
+  private async searchUp(query: string, up: string, page: number, scope?: BiliRequestScope): Promise<VideoSearch | null> {
     let mid = /^\d{1,20}$/.test(up) ? up : '';
     let name = mid ? `UID ${mid}` : up;
     let others: Array<{ mid: string; name: string }> = [];
     if (!mid) {
-      const users = await this.get<{ result?: any[] }>(await this.signed('https://api.bilibili.com/x/web-interface/wbi/search/type', { search_type: 'bili_user', keyword: up }));
+      const users = await this.get<{ result?: any[] }>(await this.signed('https://api.bilibili.com/x/web-interface/wbi/search/type', { search_type: 'bili_user', keyword: up }, scope), scope);
       if (users?.code !== 0) return null;
       const found = (users.data?.result ?? []).map((u) => ({ mid: String(u.mid), name: clean(u.uname, 30) })).filter((u) => u.mid);
       if (!found.length) return { hits: [], upMissing: true };
@@ -231,7 +249,7 @@ export class BiliVideos {
       others = found.filter((u) => u !== exact).slice(0, 3);
     }
     const body = await this.get<{ archives?: any[] }>(
-      `https://api.bilibili.com/x/series/recArchivesByKeywords?mid=${mid}&keywords=${encodeURIComponent(query)}&ps=${HITS}&pn=${page}`);
+      `https://api.bilibili.com/x/series/recArchivesByKeywords?mid=${mid}&keywords=${encodeURIComponent(query)}&ps=${HITS}&pn=${page}`, scope);
     if (body?.code !== 0) return null;
     const hits = (body.data?.archives ?? []).filter((v) => v?.bvid).map((v): VideoHit => ({
       bvid: v.bvid,
@@ -245,12 +263,12 @@ export class BiliVideos {
     return { hits, up: { mid, name, others } };
   }
 
-  async info(ref: VideoRef): Promise<VideoInfo | null> {
+  async info(ref: VideoRef, scope?: BiliRequestScope): Promise<VideoInfo | null> {
     const key = ref.bvid ? `bvid=${ref.bvid}` : `aid=${ref.aid}`;
-    const body = await this.get<any>(`https://api.bilibili.com/x/web-interface/view?${key}`);
+    const body = await this.get<any>(`https://api.bilibili.com/x/web-interface/view?${key}`, scope);
     const d = body?.code === 0 ? body.data : null;
     if (!d?.bvid) return null;
-    const tags = await this.get<Array<{ tag_name?: string }>>(`https://api.bilibili.com/x/tag/archive/tags?bvid=${d.bvid}`);
+    const tags = await this.get<Array<{ tag_name?: string }>>(`https://api.bilibili.com/x/tag/archive/tags?bvid=${d.bvid}`, scope);
     return {
       bvid: d.bvid,
       aid: Number(d.aid) || 0,
@@ -294,25 +312,25 @@ export class BiliVideos {
   }
 
   /** 一个完整 MP4 的地址（html5 播放器用的那种，最高 720p） */
-  async playUrl(bvid: string, cid: number): Promise<string | null> {
+  async playUrl(bvid: string, cid: number, scope?: BiliRequestScope): Promise<string | null> {
     try {
       const body = await this.get<{ durl?: Array<{ url?: string; backup_url?: string[] | null }> }>(await this.signed('https://api.bilibili.com/x/player/wbi/playurl', {
         bvid, cid, qn: 64, fnval: 1, platform: 'html5', high_quality: 1,
-      }));
+      }, scope), scope);
       const d = body?.code === 0 ? body.data?.durl?.[0] : undefined;
       // 有的视频 B 站给了地址、CDN 上却没有网页版文件（404，2026-10 实测）：先探一下，主地址不通试备用的
       for (const url of [d?.url, ...(d?.backup_url ?? [])].filter((u): u is string => !!u)) {
-        if (await this.reachable(url)) return url;
+        if (await this.reachable(url, scope)) return url;
       }
       return null;
     } catch { return null; }
   }
 
   /** 这个视频地址真的能取到（取头两个字节） */
-  private async reachable(url: string): Promise<boolean> {
+  private async reachable(url: string, scope?: BiliRequestScope): Promise<boolean> {
     try {
       assertBiliCurrent();
-      const { response: res } = await fetchBiliTarget(url, { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Range: 'bytes=0-1' }, signal: AbortSignal.timeout(8_000) }, biliCdnTarget);
+      const { response: res } = await fetchBiliTarget(url, { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/', Range: 'bytes=0-1' }, signal: AbortSignal.timeout(8_000) }, biliCdnTarget, { scope });
       void res.body?.cancel();
       return res.ok;
     } catch {
