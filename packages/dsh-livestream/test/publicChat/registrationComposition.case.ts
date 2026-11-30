@@ -7,7 +7,12 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+// Exercise a configured policy only in this composition; the public policy is tested separately.
+vi.mock('../../src/publicChat/httpHelper/registration_policy.json', async () => ({
+  default: (await import('./fixtures/registration-policy.json')).default,
+}));
 import { PublicChatSendController } from '../../src/publicChat/controller';
 import { FrozenPublicChatOperationJournal } from '../../src/publicChat/frozenJournal';
 import { PublicChatInputBinding } from '../../src/publicChat/inputBinding';
@@ -148,7 +153,7 @@ describe('registration sender runtime contract', () => {
 /** 经真实 Go 测试 fixture 的完整纵向：合成可信事件只产生一条固定 chat。 */
 describe('registration composition with Go test fixture', () => {
   it('delivers one fixed reply for a positive question and skips the rest', async () => {
-    const binary = process.env.DSH_SESSION_FIXTURE_BINARY;
+    const binary = process.env.DSH_REGISTRATION_SESSION_FIXTURE_BINARY;
     const qr = process.env.DSH_QR_FIXTURE;
     const bundle = process.env.DSH_SENDER_FIXTURE_BUNDLE;
     const testRoot = process.env.DSH_HOME;

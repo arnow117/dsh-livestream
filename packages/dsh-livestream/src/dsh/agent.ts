@@ -517,7 +517,12 @@ function rehearsalVideoAdmitted(sessionId: string, agent: any, state: PresetBind
     && show.isOnAir && !!show.stage.outputEpoch && isLiveAgentOf(sessionId, agent, state) && !sessionRestrictionFailed(sessionId)
     && REHEARSAL_VIDEO_TOOLS.every((name) => {
       const definition = state.trustedTools.get(name);
-      return !!definition && fullChainRegistrations(agent.ctx, agent)?.get(name)?.definition === definition;
+      try {
+        return !!definition && fullChainRegistrations(agent.ctx, agent)?.get(name)?.definition === definition
+          && agent.ctx.tools.get(name, agent) === definition;
+      } catch {
+        return false;
+      }
     });
 }
 
@@ -566,6 +571,7 @@ async function installLivePersonaAdjustments(agent: any, state: PresetBindingSta
         const replyBound = !!signal && sessionId === show.currentSession && boundAgents.get(sessionId) === agent
           && sessionOwnerStates.get(sessionId) === state && !sessionRestrictionFailed(sessionId)
           && definition && fullChainRegistrations(agent.ctx, agent)?.get('send_public_chat_reply')?.definition === definition
+          && sdkToolVisible(agent, 'send_public_chat_reply', definition)
           && publicChatBridge.replyAvailable?.(agent, signal);
         return rehearsalVideoPersonaText(replyBound ? adjusted : original, agent, signal, state);
       },
@@ -575,6 +581,11 @@ async function installLivePersonaAdjustments(agent: any, state: PresetBindingSta
   } catch {
     // The session keeps its original restrictive persona if its own scope cannot be verified.
   }
+}
+
+/** Match the trusted registration against the SDK's current restriction mask. */
+function sdkToolVisible(agent: any, name: string, definition: any): boolean {
+  try { return !!definition && agent.ctx.tools.get(name, agent) === definition; } catch { return false; }
 }
 
 /** 测试/接线 seam：经运行时回调暴露最近应用的 preset 实例处理器（生产由各实例自己的事件监听驱动） */
@@ -807,8 +818,9 @@ async function push(ctx: AgentContext, sessionId: string, text: string, now = fa
   const sourceEvent = composition?.length === 1 ? composition[0] : null;
   const expectedTool = sessionOwnerStates.get(sessionId)?.trustedTools.get('send_public_chat_reply');
   const trustedTool = expectedTool && fullChainRegistrations(agent.ctx, agent)?.get('send_public_chat_reply')?.definition === expectedTool;
-  const replyBound = !!sourceEvent && sourceEvent.kind === 'chat' && publicChatPersonaAgents.has(agent) && boundAgents.get(sessionId) === agent
+  const replyRemembered = !!sourceEvent && sourceEvent.kind === 'chat' && publicChatPersonaAgents.has(agent) && boundAgents.get(sessionId) === agent
     && !sessionRestrictionFailed(sessionId) && !!trustedTool && !!publicChatBridge.rememberReply?.(messageId, agent, sourceEvent);
+  const replyBound = replyRemembered && sdkToolVisible(agent, 'send_public_chat_reply', expectedTool);
   const readOnlyPrefix = '当前是抖音只读接入 / 本地舞台，不向抖音发送消息。\n';
   const promptText = replyBound && text.startsWith(readOnlyPrefix) ? text.slice(readOnlyPrefix.length) : text;
   // FEAT-022：点播能力的当轮提示以本场可信判定为准（与 SDK when、工具 execute、人设变量同一份判定）：
@@ -832,7 +844,7 @@ async function push(ctx: AgentContext, sessionId: string, text: string, now = fa
     if (now && agent.steer) await agent.steer(message);
     else await agent.followup(message);
   } catch (error) {
-    if (replyBound) publicChatBridge.forgetReply?.(message.id);
+    if (replyRemembered) publicChatBridge.forgetReply?.(message.id);
     throw error;
   }
   return true;
@@ -997,6 +1009,7 @@ function applyWithWeather(ctx: AgentContext, source: typeof weatherSource, confi
         && show.isOnAir && sessionId === show.currentSession && publicChatPersonaAgents.has(agent) && boundAgents.get(sessionId) === agent
         && sessionOwnerStates.get(sessionId) === instanceState && !sessionRestrictionFailed(sessionId)
         && fullChainRegistrations(agent.ctx, agent)?.get('send_public_chat_reply')?.definition === definition
+        && sdkToolVisible(agent, 'send_public_chat_reply', definition)
         && !!publicChatBridge.replyAvailable?.(agent, signal);
     };
     const unregister = registerLiveTool(definition, { when: ({ agent, signal }: any) => available(agent, signal) });

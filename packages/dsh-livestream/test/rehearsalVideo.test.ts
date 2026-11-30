@@ -99,7 +99,7 @@ describe('rehearsal anonymous bilibili video request (FEAT-022)', () => {
   const admitLegacyAgent = async (sessionId = SESSION): Promise<{ session: { id: string }; ctx: Record<string, unknown> }> => {
     const agentFixture: any = {
       session: { id: sessionId },
-      ctx: { tools: { layers: { global: { tools: new Map() }, chainLayers: () => [ownLayer()] } } },
+      ctx: { tools: { get: (name: string) => tools.get(name), layers: { global: { tools: new Map() }, chainLayers: () => [ownLayer()] } } },
     };
     await agent.handleAgentCreated({ agent: agentFixture });
     return agentFixture as never;
@@ -567,7 +567,7 @@ describe('rehearsal anonymous bilibili video request (FEAT-022)', () => {
     const agentFixture: any = {
       session: { id: SESSION },
       ctx: {
-        tools: { layers: { global: { tools: new Map() }, chainLayers: () => [ownLayer()] } },
+        tools: { get: (name: string) => tools.get(name), layers: { global: { tools: new Map() }, chainLayers: () => [ownLayer()] } },
         systemPrompt: {
           async assemble() { return { sections: sections.map((section) => ({ ...section })) }; },
           section(definition: { name: string; text: (input: { signal?: AbortSignal }) => string }) {

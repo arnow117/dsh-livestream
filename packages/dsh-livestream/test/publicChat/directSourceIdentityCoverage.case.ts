@@ -37,6 +37,7 @@ describe('direct source sender build and trusted history', () => {
       const loaded = await loadVerifiedSender(buildFile);
       expect(loaded.buildDigest).toBe(buildDigest);
       mkdirSync(data, { mode: 0o700 });
+      writeFileSync(join(data, 'public-chat-operations.json'), JSON.stringify({ schemaVersion: 4, records: [], controls: [] }), { mode: 0o600 });
       const reservation = createServer();
       await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
       const address = reservation.address();

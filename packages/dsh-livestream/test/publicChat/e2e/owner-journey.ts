@@ -343,6 +343,7 @@ export async function runOwnerJourney(input: Inputs): Promise<void> {
     const page = await browserContext.newPage();
     await page.goto(`http://127.0.0.1:${appPort}/`);
     await page.getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '平台与公屏', exact: true }).click();
     const panel = page.locator('.dl-drawer').getByRole('heading', { name: '公屏文字' }).locator('..');
     const before = input.chatCount();
     const wireBeforeSave = input.wireCount();

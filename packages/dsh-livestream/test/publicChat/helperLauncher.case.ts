@@ -2,14 +2,13 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { launchHelper } from '../../src/publicChat/helperLauncher';
 
 const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
 describe('verified private helper launcher', () => {
-  it('passes read-only FDs to the verified real helper and reaps its own process', async () => {
+  it('passes read-only FDs to the verified loopback fixture helper and reaps its own process', async () => {
     const outputRoot = process.env.DSH_PUBLIC_CHAT_FIXTURE_ROOT;
     const binary = process.env.DSH_HELPER_FIXTURE_BINARY;
     if (!outputRoot || !binary) throw new Error('isolated helper fixture paths required');
@@ -76,13 +75,13 @@ describe('verified private helper launcher', () => {
       console.info(`owned-helper-pid=${processId} reaped`);
 
       const delayedSource = join(root, 'delayed-source');
-      const productionSource = resolve(fileURLToPath(new URL('../../src/publicChat/httpHelper/', import.meta.url)));
-      await cp(productionSource, delayedSource, { recursive: true });
+      await cp(sourceDirectory, delayedSource, { recursive: true });
+      await cp(resolve(sourceDirectory, '../helper-dependency'), join(root, 'helper-dependency'), { recursive: true });
       const mainFile = join(delayedSource, 'main.go');
       const main = await readFile(mainFile, 'utf8');
-      const originalPreparation = 'targets, err := prepareFixedTargets(nil)';
+      const originalPreparation = 'server.preparedTargets, err = fixtureTargets()';
       if (main.split(originalPreparation).length !== 2) throw new Error('fixture preparation source mismatch');
-      await writeFile(mainFile, main.replace(originalPreparation, 'targets, err := delayedFixtureTargets()'));
+      await writeFile(mainFile, main.replace(originalPreparation, 'server.preparedTargets, err = delayedFixtureTargets()'));
       const pidFile = join(root, 'delayed-pid');
       const delayedGo = `package main\nimport ("errors"; "os"; "strconv"; "time")\n` +
         `func delayedFixtureTargets() (map[string]tlsTarget, error) {\n` +
@@ -93,7 +92,7 @@ describe('verified private helper launcher', () => {
       const delayedBinary = join(root, 'delayed-helper');
       execFileSync('go', ['build', '-mod=readonly', '-trimpath', '-buildvcs=false', '-o', delayedBinary, '.'], {
         cwd: delayedSource, env: { ...process.env, GOTOOLCHAIN: 'local', GOWORK: 'off', GOPROXY: 'off',
-          GOMODCACHE: join(root, 'gomodcache'), GOCACHE: join(root, 'gocache'), GOTMPDIR: join(root, 'gotmp') }, stdio: 'pipe',
+          GOMODCACHE: process.env.DSH_GO_MODULE_CACHE ?? join(root, 'gomodcache'), GOCACHE: join(root, 'gocache'), GOTMPDIR: join(root, 'gotmp') }, stdio: 'pipe',
       });
       const delayedSources: Record<string, string> = {};
       for (const name of (await readdir(delayedSource)).filter((entry) => !entry.endsWith('_test.go')).sort()) {

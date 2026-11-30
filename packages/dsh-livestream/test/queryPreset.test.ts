@@ -487,4 +487,54 @@ describe('actual livestream preset composition', () => {
     } finally { await stack.cleanup(); }
   }, 30000);
 
+  it.each([['dsh-livestream', 'bilibili'], ['dsh-livestream-douyin', 'douyin']])(
+    'rehearsal prompt follows third-party SDK deny policy in %s', async (preset, platform) => {
+      const stack = await buildStack(preset, true);
+      const { ctx, runtime } = stack;
+      try {
+        runtime.updateSettings({ livePlatform: platform, rehearsalVideoEnabled: true });
+        runtime.show.setPlatform(platform);
+        const handle = await ctx.agents.create({ sessionId: SessionId('rehearsal-restriction-probe'),
+          agentOptions: { provider: 'fixture', model: 'fixture' }, setup: stack.mount });
+        const agent = handle.agent;
+        const texts: string[] = [];
+        const capture = (target: any) => { if (target) target.followup = async (message: any) => { texts.push(message.content[0].text); }; };
+        capture(agent);
+        const entry = (ctx.agents as any).get?.(agent.session.id);
+        if (entry && entry !== agent) capture(entry.followup ? entry : entry.agent);
+        runtime.show.goLive(agent.session.id);
+        const inspect = async () => {
+          const signal = new AbortController().signal;
+          const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal });
+          try {
+            expect(await runtime.hooks.push(agent.session.id, '点播一个视频')).toBe(true);
+            return { tools: ctx.tools.schemas(agent, set).map((schema: any) => schema.name),
+              prompt: renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(agent), signal })), event: texts.at(-1) ?? '' };
+          } finally { set.dispose(); }
+        };
+        const before = await inspect();
+        expect(before.tools).toContain('play_video');
+        expect(before.prompt).toContain('play_video');
+        expect(before.event).toContain('play_video');
+        for (const name of ['search_videos', 'play_video', 'stop_video']) {
+          const lift = agent.ctx.tools.restrict({ deny: [name] });
+          try {
+            const current = await inspect();
+            expect(current.tools).not.toContain(name);
+            for (const videoTool of ['search_videos', 'play_video', 'stop_video']) {
+              expect(current.tools).not.toContain(videoTool);
+              expect(current.prompt).not.toContain(videoTool);
+              expect(current.event).not.toContain(videoTool);
+            }
+          } finally { lift(); }
+          const restored = await inspect();
+          for (const videoTool of ['search_videos', 'play_video', 'stop_video']) {
+            expect(restored.tools).toContain(videoTool);
+            expect(restored.prompt).toContain(videoTool);
+            expect(restored.event).toContain(videoTool);
+          }
+        }
+      } finally { await stack.cleanup(); }
+    },
+  );
 });
