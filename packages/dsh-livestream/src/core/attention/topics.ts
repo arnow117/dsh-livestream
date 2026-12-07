@@ -9,6 +9,7 @@ import type {
   LiveMembershipEvent,
   LiveSuperChatEvent,
   LiveUser,
+  LiveEventOrigin,
 } from '../live';
 
 /**
@@ -49,7 +50,7 @@ export type TopicBody =
   | { kind: 'gifts'; events: LiveGiftEvent[]; more: number }
   | { kind: 'chat'; picks: ChatPick[] }
   /** 很多人在刷同一句 */
-  | { kind: 'trend'; key: string; samples: string[]; users: number }
+  | { kind: 'trend'; key: string; samples: string[]; users: number; origins?: LiveEventOrigin[] }
   | { kind: 'welcome'; users: LiveUser[]; more: number }
   | { kind: 'follow'; users: LiveUser[]; more: number }
   /** 一段时间没人说话：她自己找话说 */

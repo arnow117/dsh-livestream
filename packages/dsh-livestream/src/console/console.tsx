@@ -25,19 +25,16 @@ import type { StageDesignView } from '../shared/stageDesign';
 import type { WorkbenchView } from '../shared/workbench';
 import { PublicChatSettingsPanel, type PublicChatView } from '../publicChat/PublicChatSettingsPanel';
 import type { PublicChatSettings } from '../publicChat/settings';
+import { shareGameSummary } from './ownerGameShare';
 
 // ── DSH 服务 ──────────────────────────────────────────
-
-interface RemoteResult { ok: boolean; error?: { message: string } }
 
 export interface ConsoleServices {
   workspaces: { list: { getSnapshot(): { items: readonly { workspaceId: string }[] } } };
   uiWorkspace: { openSession(sessionId: string): void };
   sessions: {
-    create(opts: { workspaceId: string }): Promise<string>;
     using<T>(target: string, options: { source: string }, operation: (reference: { ready: Promise<{ session: any }> }) => T | Promise<T>): Promise<T>;
   };
-  remote: { agentPresets: { select(sessionId: string, presetId: string): Promise<RemoteResult> } };
   layout: { selectPanel(panelId: string | null): void };
 }
 
@@ -75,10 +72,6 @@ function useServices(): ConsoleServices | null {
 
 // ── 宿主接口 ──────────────────────────────────────────
 
-const PRESET_ID = 'dsh-livestream';
-/** 游戏线（另一个会话里的她，专门玩游戏）用的预设 */
-const GAME_PRESET_ID = 'dsh-livestream-game';
-const DOUYIN_PRESET_ID = 'dsh-livestream-douyin';
 const SECRET_REFS = { cookie: 'BILIBILI_COOKIE', tts: 'DOUBAO_TTS_API_KEY', appId: 'DOUBAO_TTS_APP_ID', accessKey: 'DOUBAO_TTS_ACCESS_KEY', glm: 'GLM_CODING_PLAN_API_KEY' } as const;
 const COLLECTOR_TEXT: Record<RoomControlSnapshot['collector'], string> = {
   unknown: '状态未确认',
@@ -95,8 +88,12 @@ interface SpokenLine { text: string; mood: string; at: number }
 interface ShowStatus {
   live: { state: string; room?: { title?: string; anchorName?: string; realRoomId?: number }; loggedIn: boolean; stats: { online?: number; live?: boolean }; perMinute: Record<string, number>; lastError?: string };
   onAir: boolean;
+  /** 本场是本机彩排；真实来源须另行显式接入。 */
+  rehearsal?: boolean;
+  rehearsalSource?: { platform: 'bilibili' | 'douyin'; roomId: string | number } | null;
   brain: 'off' | 'listening' | 'thinking' | 'speaking' | 'away';
   brainSession: string | null;
+  shareGeneration: string | null;
   heat: string;
   audience: boolean;
   pending: Record<string, number>;
@@ -104,12 +101,14 @@ interface ShowStatus {
   stageWatchers: number;
   outputCapabilities?: { capableSpeakers: number; legacySpeakers: number; capablePreviews: number; legacyPreviews: number };
   query?: QueryResult | { kind: QueryResult['kind']; status: 'searching'; queryId: string } | null;
+  turnFailure?: { kind: 'missing_credential' | 'model_error' | 'store_unavailable' } | null;
   roomId: number | null;
 }
 interface BroadcastStatus {
   phase: 'idle' | 'preparing' | 'face' | 'streaming' | 'stopping' | 'error';
   step: string;
   roomId: number | null;
+  sessionId?: string | null;
   faceQr: string | null;
   error: string | null;
   health: { active: boolean; timecode: string; skipped: number; total: number; renderSkipped: number; outputSkipped: number; kbps: number } | null;
@@ -125,7 +124,7 @@ export interface HostState {
   runtime?: { localRehearsal: boolean; ttsBackend: 'macos' | 'yovoice' | 'doubao' };
   douyinBridgeUrl?: string;
   roomControl: RoomControlSnapshot;
-  settings: { livePlatform: 'bilibili' | 'douyin'; douyinRoomId: string; roomId: number | null; character: string; template: string; voice: string; tts: TtsSettings; readOnlyQueries: QuerySettings; rehearsalVideoEnabled: boolean; stagePort: number; idleAfterSec: number; gameChatGapSec?: number; distillModel: string; ownRooms: number[]; broadcast: boolean; areaId: number | null; liveTitle: string; pushProtocol: 'srt' | 'rtmp'; streamKbps: number; asrPython: string; asrModel: string; boardText: string; noticeText?: string; pace?: { welcomeSec?: number | 'off'; thanksSec?: number; followSec?: number; chatPicks?: number }; blocked?: BlockedViewer[] };
+  settings: { livePlatform: 'bilibili' | 'douyin'; douyinRoomId: string; roomId: number | null; character: string; template: string; voice: string; tts: TtsSettings; readOnlyQueries: QuerySettings; rehearsalVideoEnabled: boolean; exampleSourceEnabled: boolean; exampleToolEnabled: boolean; stagePort: number; idleAfterSec: number; gameChatGapSec?: number; distillModel: string; ownRooms: number[]; broadcast: boolean; areaId: number | null; liveTitle: string; pushProtocol: 'srt' | 'rtmp'; streamKbps: number; asrPython: string; asrModel: string; boardText: string; noticeText?: string; pace?: { welcomeSec?: number | 'off'; thanksSec?: number; followSec?: number; chatPicks?: number }; blocked?: BlockedViewer[] };
   /** FEAT-006：会话上下文视图（saved/health/active），内部 bindings 不回显 */
   sessionContext?: SessionContextStateView;
   workbench?: WorkbenchView;
@@ -157,7 +156,7 @@ const publicChatTarget = (state: HostState) => state.settings.livePlatform === '
 
 // ── 事件流 ────────────────────────────────────────────
 
-interface FeedRow { key: string; kind: string; uid: string; name: string; text: string; yuan?: number; at: number }
+interface FeedRow { key: string; kind: string; uid: string; name: string; text: string; yuan?: number; origin?: 'simulated' | 'example'; at: number }
 
 interface Live {
   status: ShowStatus | null;
@@ -192,8 +191,9 @@ function connectFeed(): void {
           : ev.kind === 'membership' ? `开通了${ev.level}`
             : ev.kind === 'enter' ? '进入直播间' : '关注了直播间';
       setLive((l) => {
-        const existing = l.feed.findIndex((r) => r.key === ev.id);
-        const row: FeedRow = { key: ev.id, kind: ev.kind, uid: ev.user.id, name: ev.user.name, text, yuan: ev.yuan, at: Date.now() };
+        const key = JSON.stringify([ev.origin ?? 'platform', ev.platform ?? '', ev.id]);
+        const existing = l.feed.findIndex((r) => r.key === key);
+        const row: FeedRow = { key, kind: ev.kind, uid: ev.user.id, name: ev.user.name, text, yuan: ev.yuan, origin: ev.origin, at: Date.now() };
         const feed = existing >= 0 ? l.feed.map((r, i) => (i === existing ? row : r)) : [...l.feed, row].slice(-200);
         return { ...l, feed };
       });
@@ -216,29 +216,6 @@ function useLive(): Live {
 
 // ── 开播：会话 ────────────────────────────────────────
 
-/** 开一个用「大肥鱼直播」预设的会话（她直播用） */
-export async function createBrainSession(svc: ConsoleServices, line: 'live' | 'game' = 'live', platform: 'bilibili' | 'douyin' = 'bilibili'): Promise<string> {
-  const workspace = svc.workspaces.list.getSnapshot().items[0];
-  if (!workspace) throw new Error('先在 DSH 里打开一个工作区。');
-  const sessionId = await svc.sessions.create({ workspaceId: workspace.workspaceId });
-  const preset = line === 'game' ? GAME_PRESET_ID : platform === 'douyin' ? DOUYIN_PRESET_ID : PRESET_ID;
-  const selected = await svc.remote.agentPresets.select(sessionId, preset);
-  if (!selected.ok) throw new Error(selected.error?.message ?? `没能用上「${line === 'game' ? '大肥鱼直播·游戏线' : '大肥鱼直播'}」预设。`);
-  // 让会话就绪（agent 起来），身体才能往里推
-  // 会话列表里一眼认得出是哪一场（不然叫「未命名」）
-  const d = new Date();
-  const title = `直播${line === 'game' ? '游戏线' : ''} · ${d.getMonth() + 1}月${d.getDate()}日 ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
-  await svc.sessions.using(sessionId, { source: 'controllerOperation' }, async (reference) => {
-    const { session } = await reference.ready;
-    await session.rename?.(title)?.catch?.(() => {});
-  });
-  return sessionId;
-}
-
-/**
- * FEAT-006 管理路径：已保存会话设置的 live 主线走新的 /sessions（原生 create + 冻结快照 + 受限工具）。
- * 完成命名可保留 sessions.using()，不再对该新会话二次 preset.select。
- */
 /**
  * FEAT-006（正式评审 R2）：损坏的保存记录（invalid）不同于真正无配置的 legacy。
  * 开始动作共用这一守卫：invalid 状态返回拒绝理由（调用方在任何 native/preset/broadcast/onair
@@ -250,10 +227,10 @@ export function sessionContextStartBlockReason(state: { sessionContext?: { inval
   return `会话设置已损坏，无法开始直播（${invalid}）；请修正或关闭会话设置后再开始`;
 }
 
-export async function createManagedBrainSession(svc: ConsoleServices, platform: 'bilibili' | 'douyin', savedRevision: number | null, operationId?: string): Promise<string> {
-  void savedRevision; void platform;
+/** 宿主按当前设置与门店绑定决定如何创建原生主播会话。 */
+async function createBrainSession(svc: ConsoleServices, intent: 'platform' | 'rehearsal', operationId?: string, replaceSessionId?: string): Promise<string> {
   const workspace = svc.workspaces.list.getSnapshot().items[0];
-  const result = await api<{ sessionId: string }>('sessions', { ...(workspace ? { workspaceId: workspace.workspaceId } : {}), ...(operationId ? { operationId } : {}) });
+  const result = await api<{ sessionId: string }>('sessions', { ...(workspace ? { workspaceId: workspace.workspaceId } : {}), ...(operationId ? { operationId } : {}), ...(replaceSessionId ? { replaceSessionId } : {}), intent });
   const d = new Date();
   const title = `直播 · ${d.getMonth() + 1}月${d.getDate()}日 ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
   await svc.sessions.using(result.sessionId, { source: 'controllerOperation' }, async (reference) => {
@@ -542,6 +519,7 @@ export function Console() {
   const [busy, error, run] = useBusy();
   const [room, setRoom] = useState('');
   const [platformDraft, setPlatformDraft] = useState<'bilibili' | 'douyin'>('bilibili');
+  const [sourceDrafts, setSourceDrafts] = useState({ douyin: '', bilibili: '' });
   const [roomControl, setRoomControl] = useState<RoomControlSnapshot | null>(null);
   const [connectPending, setConnectPending] = useState(false);
   const [roomError, setRoomError] = useState('');
@@ -574,6 +552,7 @@ export function Console() {
       draftInitialized.current = true;
       setPlatformDraft(s.settings.livePlatform);
       setRoom(s.settings.livePlatform === 'douyin' ? s.settings.douyinRoomId : s.settings.roomId ? String(s.settings.roomId) : '');
+      setSourceDrafts({ douyin: s.settings.douyinRoomId, bilibili: s.settings.roomId ? String(s.settings.roomId) : '' });
     }
   });
   useEffect(() => { void refresh().catch(() => {}); }, []);
@@ -651,10 +630,19 @@ export function Console() {
     roomIsSaved = false;
   }
   const localRehearsal = host?.runtime?.localRehearsal === true;
+  const bc = liveBc ?? host?.broadcast ?? null;
+  const canControlBroadcast = !!host && !douyin && !localRehearsal;
+  const broadcastWithoutStage = canControlBroadcast && !show?.onAir && !!bc
+    && (bc.ownedActivity || (bc.phase !== 'idle' && bc.phase !== 'error'));
   const localVoice = host?.runtime?.ttsBackend === 'macos' || host?.runtime?.ttsBackend === 'yovoice';
   const localVoiceLabel = host?.runtime?.ttsBackend === 'yovoice' ? 'yovoice / VoxCPM2' : 'Mac 本地语音';
 
-  const goLive = () => {
+  /**
+   * FEAT-023：开始动作分两类。
+   * - platform：原来的平台主持（B 站开播、抖音本地舞台）。
+   * - rehearsal：本机彩排。不选平台、不存房间、不连采集器，只接本机模拟观众。
+   */
+  const startShow = (intent: 'platform' | 'rehearsal', replaceSessionId?: string) => {
     setRehearsalOpen(false);
     return run(async () => {
     if (!svc) throw new Error('插件还没准备好，刷新一下页面再试。');
@@ -662,32 +650,34 @@ export function Console() {
     // 开始动作在任何 native create / preset select / broadcast / onair 副作用之前拒绝；按钮禁用仅作补充
     const blocked = sessionContextStartBlockReason(host);
     if (blocked) throw new Error(blocked);
+    const rehearsal = intent === 'rehearsal';
     // FEAT-018 T004：开始本地舞台前由宿主复核房间与语音；语音没准备或证据过期时
     // start-show 动作内按需准备并重新检查，不需要先单独「检查声音」。
+    // FEAT-023：本机彩排不查房间——彩排与平台、房间无关。
     let operationId: string | undefined;
-    if (douyin && host?.workbench?.candidate) {
+    if (replaceSessionId || ((douyin || rehearsal) && host?.workbench?.candidate)) {
       if (workbenchBusy) throw new Error('工作台操作正在进行，请稍候');
-      if (host.workbench.voice.state === 'unknown') throw new Error(host.workbench.voice.reason ?? '语音状态未确认，请先核对原操作');
-      const prepared = await api<{ ok: true; operationId: string }>('workbench', { action: 'start-show' });
+      if (!rehearsal && !replaceSessionId && host?.workbench?.voice.state === 'unknown') throw new Error(host.workbench.voice.reason ?? '语音状态未确认，请先核对原操作');
+      const prepared = await api<{ ok: true; operationId: string }>('workbench', { action: 'start-show', intent, ...(replaceSessionId ? { replaceSessionId } : {}) });
       operationId = prepared.operationId;
     }
-    const managed = host?.sessionContext?.saved != null || (douyin && !!host?.workbench?.candidate);
-    const sessionId = managed
-      ? await createManagedBrainSession(svc, douyin ? 'douyin' : 'bilibili', host?.sessionContext?.saved?.revision ?? null, operationId)
-      : await createBrainSession(svc, 'live', douyin ? 'douyin' : 'bilibili');
+    const sessionId = await createBrainSession(svc, intent, operationId, replaceSessionId);
     // 推流到 B 站：先开播拿推流码、OBS 推上流（可能要扫码人脸认证），推上了她再开口
-    if (!douyin && settings?.broadcast) {
-      await api('broadcast/start', {});
-      await waitBroadcast();
+    if (!replaceSessionId && !douyin && !rehearsal && settings?.broadcast) {
+      await api('broadcast/start', { sessionId });
+      await waitBroadcast(sessionId);
     }
-    // 游戏线：没装 dsh-game（预设里没有游戏工具）也开得出来，只是用不上；游戏线继续原创建路径
-    const gameSessionId = localRehearsal || douyin ? undefined : await createBrainSession(svc, 'game').catch(() => undefined);
-    await api('onair', { sessionId, gameSessionId });
+    await api('onair', { sessionId, intent, ...(replaceSessionId ? { replaceSessionId, operationId } : {}) });
     await refresh();
     });
   };
 
-  const endLive = () => run(async () => { await api('offair', {}); await refresh(); });
+  const endLive = () => run(async () => { await api('offair', { intent: show?.rehearsal ? 'rehearsal' : 'platform' }); await refresh(); });
+  const stopBroadcast = () => run(async () => {
+    const next = await api('broadcast/stop', { sessionId: bc?.sessionId ?? null });
+    setHost(next);
+    setLive((current) => ({ ...current, broadcast: next.broadcast }));
+  });
 
   const saveRoom = () => run(async () => {
     const target = platformDraft === 'douyin' ? { douyinRoomId: parseDouyinRoomId(room) } : { roomId: Number(room) };
@@ -697,7 +687,8 @@ export function Console() {
   const roomAction = (path: 'connect' | 'disconnect' | 'collector/stop', extra: Record<string, unknown> = {}) => {
     const sequence = ++roomActionSequence.current;
     let revision = host?.roomControl?.controlRevision;
-    if (path === 'connect' && !douyin && revision) {
+    const sourcePlatform = (extra.source as { platform?: string } | undefined)?.platform;
+    if (path === 'connect' && (sourcePlatform ?? (douyin ? 'douyin' : 'bilibili')) === 'bilibili' && extra.action !== 'adopt' && revision) {
       const id = crypto.randomUUID();
       pendingBiliConnect.current = { id, revision };
       extra = { ...extra, connectId: id };
@@ -710,7 +701,11 @@ export function Console() {
     if (path === 'connect') setConnectPending(true);
     else setConnectPending(false);
     void api(path, { controlRevision: revision, ...extra }).then((result) => {
-      if (sequence === roomActionSequence.current) setHost(result);
+      if (sequence === roomActionSequence.current) {
+        setHost(result);
+        setRoomControl(result.roomControl);
+        setLive((current) => ({ ...current, status: result.show }));
+      }
     }).catch(async (reason) => {
       if (sequence !== roomActionSequence.current) return;
       setRoomError((reason as Error).message);
@@ -739,14 +734,50 @@ export function Console() {
     void navigator.clipboard.writeText(host.stageUrl).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); });
   };
 
-  const bc = liveBc ?? host?.broadcast ?? null;
   const conn = show?.live.state ?? 'idle';
+  const sourceSettings = (prefix: string) => <div className="dl-field">
+    <h3>来源房间</h3>
+    <p className="dl-hint">保存房间、连接订阅和接入本场分别操作。连接不代表发送授权。</p>
+    {(['douyin', 'bilibili'] as const).map((platform) => {
+      const saved = platform === 'douyin' ? settings?.douyinRoomId || null : settings?.roomId ?? null;
+      const active = !!saved && roomControl?.target.platform === platform && roomControl.target.roomId === saved && conn !== 'idle';
+      const adopted = !!saved && show?.rehearsalSource?.platform === platform && show.rehearsalSource.roomId === saved;
+      const label = platform === 'douyin' ? '抖音' : 'B 站';
+      return <div className="dl-field" key={platform}>
+        <label htmlFor={`${prefix}-${platform}-source`}>{label}房间</label>
+        <div className="dl-row">
+          <input id={`${prefix}-${platform}-source`} value={sourceDrafts[platform]} disabled={!host || busy} onChange={(event) => {
+            const value = platform === 'bilibili' ? event.target.value.replace(/\D/g, '') : event.target.value;
+            setSourceDrafts((current) => ({ ...current, [platform]: value }));
+          }} />
+          <button type="button" disabled={!host || busy || !!unknownOperation} onClick={() => run(async () => {
+            const value = sourceDrafts[platform].trim();
+            const field = platform === 'douyin' ? { douyinRoomId: value ? parseDouyinRoomId(value) : '' } : { roomId: value ? Number(value) : null };
+            const previousRoom = platform === 'douyin' ? settings?.douyinRoomId ?? '' : settings?.roomId ? String(settings.roomId) : '';
+            const updated = await api('settings', { sourceIntent: platform, ...field, controlRevision: host?.roomControl.controlRevision });
+            setHost(updated);
+            if (platformDraft === platform) {
+              const savedRoom = platform === 'douyin' ? updated.settings.douyinRoomId : updated.settings.roomId ? String(updated.settings.roomId) : '';
+              setRoom((draft) => draft === previousRoom ? savedRoom : draft);
+            }
+          })}>保存{label}</button>
+          {show?.rehearsal && saved && !active && <button type="button" disabled={busy || connectPending || conn !== 'idle' || !!unknownOperation || (localRehearsal && platform === 'bilibili')} onClick={() => roomAction('connect', { action: 'connect', source: { platform, roomId: saved } })}>连接{label}</button>}
+          {show?.rehearsal && active && conn === 'connected' && !adopted && <button type="button" disabled={busy || !!unknownOperation} onClick={() => roomAction('connect', { action: 'adopt', source: { platform, roomId: saved } })}>接入本场</button>}
+          {show?.rehearsal && active && <button type="button" onClick={() => roomAction('disconnect')}>断开{label}订阅</button>}
+        </div>
+        <p className="dl-hint" aria-live="polite">{saved ? `已配置 ${saved}` : '未配置'} · {active ? CONN_TEXT[conn] ?? conn : '未连接'}{adopted ? ' · 已接入本场（只读）' : ' · 未接入本场'}</p>
+      </div>;
+    })}
+    {roomError && <p role="alert" className="dl-error">{roomError}</p>}
+  </div>;
   const canRehearse = douyin && !!host?.workbench?.candidate && !show?.onAir;
   const connTone = conn === 'connected' ? 'ok' : conn === 'error' ? 'bad' : conn === 'idle' ? 'idle' : 'warn';
   // FEAT-018 T004 / DEC-006：四段自检状态条的真实数据。
   // 开始动作在宿主核对已保存的房间，按需准备并重查语音。
   const workbenchStageBlock = !!douyin && !!host?.workbench?.candidate
     && (!settings?.douyinRoomId || host.workbench.voice.state === 'unknown');
+  // FEAT-023：本机彩排的缺项：房间、采集与平台都不算缺，只看安装件、原操作与语音。
+  const rehearsalBlockers = host?.workbench?.rehearsal?.blockers ?? [];
   const workbenchDanmaku = douyin && host?.workbench?.candidate ? (() => {
     if (unknownOperation) return { label: '待核对', detail: unknownOperation.error ?? '上一次采集操作结果未确认，请先核对原操作', connected: false, failed: false, connecting: false, connectDisabled: true };
     if (!roomIsSaved && conn === 'idle') return { label: '待保存房间', detail: '保存房间后可连接弹幕', connected: false, failed: false, connecting: false, connectDisabled: true };
@@ -802,10 +833,6 @@ export function Console() {
           <input defaultValue={settings?.idleAfterSec ?? 45} inputMode="numeric" title="找话说（秒）" onBlur={(e) => choose({ idleAfterSec: Number(e.target.value.replace(/\D/g, '')) || 45 })} />
           <span className="dl-meta">秒：直播间没动静这么久，她自己找话说</span>
         </div>
-        {!douyin && <div className="dl-row">
-          <input defaultValue={settings?.gameChatGapSec ?? 15} inputMode="numeric" title="弹幕间隔（秒）" onBlur={(e) => choose({ gameChatGapSec: Number(e.target.value.replace(/\D/g, '')) || 15 })} />
-          <span className="dl-meta">秒：玩游戏时弹幕至少隔这么久推给她一次</span>
-        </div>}
         <div className="dl-pace">
           {PACE_FIELDS.map(([key, label]) => (
             <label key={key}>
@@ -860,29 +887,35 @@ export function Console() {
                   : localRehearsal
                   ? <span className="dl-pill"><Dot tone="ok" />本地模拟互动</span>
                   : <span className="dl-pill"><Dot tone={connTone} />直播间{CONN_TEXT[conn] ?? conn}{show?.live.room?.title ? ` · ${show.live.room.title}` : ''}</span>}
+                {/* FEAT-023：彩排中的这一场只接本机模拟观众 */}
+                {show?.rehearsal && <span className="dl-pill dl-pill-rehearsal"><Dot tone="ok" />本机彩排 · 模拟观众</span>}
                 {localRehearsal && (
                   <span className="dl-pill">
                     <Dot tone={localVoice ? 'ok' : 'warn'} />
                     {localVoice ? `已选择 ${localVoiceLabel}` : '未选择本地语音'}
                   </span>
                 )}
-                <span className="dl-pill"><Dot tone={show?.stageWatchers ? 'ok' : 'idle'} />{localRehearsal || douyin
-                  ? (show?.stageWatchers ? `本地舞台已连接 ${show.stageWatchers} 个` : '本地舞台尚未打开')
-                  : (show?.stageWatchers ? `OBS 已连上 ${show.stageWatchers} 个` : 'OBS 还没打开舞台')}</span>
+                <span className="dl-pill"><Dot tone={show?.stageWatchers ? 'ok' : 'idle'} />{show?.stageWatchers ? `舞台已连接 ${show.stageWatchers} 个` : '舞台尚未打开'}</span>
                 {bc && bc.phase !== 'idle' && <BroadcastPill bc={bc} />}
               </div>
             </div>
           </div>
           <div className="dl-top-actions">
             {!show?.onAir && !localRehearsal && !douyin && (
-              <button className={`dl-switch${settings?.broadcast ? ' dl-on' : ''}`} disabled={busy} title="关着：只在本地彩排（OBS 不推流）；开着：开播时真的推流到 B 站" onClick={() => choose({ broadcast: !settings?.broadcast })}>
+              <button className={`dl-switch${settings?.broadcast ? ' dl-on' : ''}`} disabled={busy || broadcastWithoutStage} title="关着：只在本地彩排（OBS 不推流）；开着：开播时真的推流到 B 站" onClick={() => choose({ broadcast: !settings?.broadcast })}>
                 <i /><span>{settings?.broadcast ? '推流到 B 站' : '本地彩排'}</span>
               </button>
             )}
             {canRehearse && <button className="dl-btn" aria-expanded={rehearsalOpen} onClick={() => setRehearsalOpen((open) => !open)}>开播前彩排</button>}
             {show?.onAir
               ? <button className="dl-btn dl-danger" disabled={busy} onClick={endLive}>下播（先让她道别）</button>
-              : <button className="dl-btn dl-primary" disabled={!host || busy || workbenchBusy || !!host?.sessionContext?.invalid || workbenchStageBlock || bc?.phase === 'preparing' || bc?.phase === 'face' || (bc?.phase === 'error' && bc.ownedActivity)} title={host?.sessionContext?.invalid ? '会话设置已损坏：请修正或关闭会话设置后再开始' : workbenchStageBlock ? host?.workbench?.voice.reason ?? '语音状态未确认，请先核对原操作' : undefined} onClick={goLive}><i className="dl-go-dot" />{douyin ? '开始本地舞台' : settings?.broadcast ? '开播' : '开始彩排'}</button>}
+              : broadcastWithoutStage
+                ? <button className="dl-btn dl-danger" disabled={busy || bc?.phase === 'stopping'} onClick={stopBroadcast}>{bc?.phase === 'error' ? '重试停止推流' : '停止推流'}</button>
+                : <button className="dl-btn dl-primary" disabled={!host || busy || workbenchBusy || !!host?.sessionContext?.invalid || workbenchStageBlock} title={host?.sessionContext?.invalid ? '会话设置已损坏：请修正或关闭会话设置后再开始' : workbenchStageBlock ? host?.workbench?.voice.reason ?? '语音状态未确认，请先核对原操作' : undefined} onClick={() => startShow('platform')}><i className="dl-go-dot" />{douyin ? '开始本地舞台' : settings?.broadcast ? '开播' : '开始彩排'}</button>}
+            {/* FEAT-023：本机彩排是独立入口：不需要选平台、保存房间或连采集器。 */}
+            {!show?.onAir && (
+              <button className="dl-btn dl-rehearsal-start" disabled={!host || busy || workbenchBusy || !!host?.sessionContext?.invalid || broadcastWithoutStage} title="本机彩排：只接本机模拟观众，不需要选平台、保存房间或连采集器；不连平台、不发言、不推流" onClick={() => startShow('rehearsal')}>开始本机彩排</button>
+            )}
           </div>
         </header>
         {canRehearse && page === 'live' && !drawer && rehearsalOpen && <RehearsalPanel />}
@@ -911,15 +944,20 @@ export function Console() {
           disabled={busy}
           onBusyChange={setWorkbenchBusy}
         />}
+        {/* FEAT-023：本机彩排的缺项直接写在这一步：房间与采集都不在彩排的前提里。 */}
+        {!show?.onAir && !localRehearsal && rehearsalBlockers.length > 0 && (
+          <p className="dl-hint dl-rehearsal-hint">本机彩排还差：{rehearsalBlockers.join('；')}</p>
+        )}
         </section>
         {error && <p className="dl-error dl-banner">{error}</p>}
         {bc?.phase === 'error' && bc.error && error !== bc.error && <p className="dl-error dl-banner">{bc.error}</p>}
-        {!douyin && !localRehearsal && bc?.phase === 'error' && bc.ownedActivity && (
-          <button className="dl-btn" disabled={busy} onClick={() => run(async () => { await api('broadcast/stop', {}); await refresh(); })}>重试停止推流</button>
+        {canControlBroadcast && show?.onAir && bc?.phase === 'error' && bc.ownedActivity && (
+          <button className="dl-btn" disabled={busy} onClick={stopBroadcast}>重试停止推流</button>
         )}
-        {bc?.phase === 'face' && bc.faceQr && <FaceModal qr={bc.faceQr} onCancel={() => run(async () => { await api('broadcast/stop', {}); await refresh(); })} />}
+        {bc?.phase === 'face' && bc.faceQr && <FaceModal qr={bc.faceQr} onCancel={stopBroadcast} />}
 
         <section className="dl-field dl-room-control" aria-labelledby="room-control-title">
+          {sourceSettings('live')}
           <div className="dl-room-heading">
             <h2 id="room-control-title">直播间</h2>
           <p className="dl-hint">已保存：{settings?.livePlatform === 'douyin' ? '抖音' : 'B 站'} {settings?.livePlatform === 'douyin' ? settings.douyinRoomId || '未设置' : settings?.roomId ?? '未设置'}</p>
@@ -943,13 +981,15 @@ export function Console() {
             <button disabled={busy || !room || !!unknownOperation} onClick={saveRoom}>保存</button>
             {!workbenchDanmaku && (conn === 'idle' && !connectPending
               ? <button disabled={busy || !roomIsSaved || (!!roomControl && roomControl.operation.state !== 'idle') || (localRehearsal && !douyin)} onClick={() => roomAction('connect', { action: 'connect' })}>连接</button>
-              : <button onClick={() => roomAction('disconnect')}>断开订阅</button>)}
+              : <button onClick={() => roomAction('disconnect')}>{roomControl && roomControl.target.platform !== settings?.livePlatform ? '断开当前订阅' : '断开订阅'}</button>)}
             {!workbenchDanmaku && douyin && conn === 'error' && <button disabled={busy || !!roomControl?.operation && roomControl.operation.state !== 'idle'} onClick={() => roomAction('connect', { action: 'retry' })}>重试连接</button>}
           </div>
           </div>
           </div>
           {!workbenchDanmaku && <div className="dl-room-status">
-          <p className="dl-hint" aria-live="polite">连接状态：{connectPending ? '连接中' : CONN_TEXT[conn] ?? conn}</p>
+          <p className="dl-hint" aria-live="polite">连接状态：{connectPending ? '连接中' : conn !== 'idle' && roomControl && roomControl.target.platform !== settings?.livePlatform
+            ? `当前订阅 ${roomControl.target.platform === 'douyin' ? '抖音' : 'B 站'} ${roomControl.target.roomId ?? ''}（${CONN_TEXT[conn] ?? conn}）`
+            : CONN_TEXT[conn] ?? conn}</p>
           {douyin && <p className="dl-hint">采集服务：{roomControl?.bridge === 'online' ? '可用' : roomControl?.bridge === 'offline' ? '不可用' : '正在检查'}；房间状态：{COLLECTOR_TEXT[roomControl?.collector ?? 'unknown']}</p>}
           {douyin && settings?.douyinRoomId && <p className="dl-hint">实际开播状态在这里核对：<a href={`https://live.douyin.com/${settings.douyinRoomId}`} target="_blank" rel="noreferrer">打开抖音直播间</a>（或在直播伴侣确认「正在直播」）。</p>}
           </div>}
@@ -972,7 +1012,7 @@ export function Console() {
           {!douyin && settings?.roomId ? (
             <label className="dl-check"><input type="checkbox" checked={settings.ownRooms.includes(settings.roomId)} onChange={(event) => choose({ ownRoom: event.target.checked })} /> 这是我自己的直播间：记住常来的观众（别人的直播间只旁观，不记）</label>
           ) : null}
-          {!douyin && show?.live.state === 'connected' && !show.live.loggedIn && <p className="dl-hint">匿名连接：部分观众的名字会被 B 站打码。</p>}
+          {!douyin && roomControl?.target.platform === 'bilibili' && show?.live.state === 'connected' && !show.live.loggedIn && <p className="dl-hint">匿名连接：部分观众的名字会被 B 站打码。</p>}
           {show?.live.lastError && <p role="alert" className="dl-error">{show.live.lastError}</p>}
         </section>
 
@@ -1044,7 +1084,7 @@ export function Console() {
                 <button className={dock === 'sim' ? 'dl-on' : ''} onClick={() => setDock('sim')}>模拟观众</button>
                 <span className="dl-meta">{dock === 'owner' ? (douyin ? '本地舞台会播放她的回答' : '观众也会听到她的回答') : canRehearse ? '' : '不开直播间也能彩排'}</span>
               </nav>
-              {dock === 'owner' ? <OwnerSay onAir={!!show?.onAir} /> : canRehearse ? <p className="dl-hint">未开播时请使用顶栏「开播前彩排」试听回答。</p> : <Simulator douyin={!!douyin} />}
+              {dock === 'owner' ? <OwnerSay show={show} /> : canRehearse ? <p className="dl-hint">未开播时请使用顶栏「开播前彩排」试听回答。</p> : <Simulator douyin={!!douyin} exampleEnabled={settings?.exampleSourceEnabled === true} sessionId={show?.rehearsal ? show.brainSession : null} />}
             </section>
 
             <div className="dl-side-head">
@@ -1057,6 +1097,16 @@ export function Console() {
               </div>
             </div>
             <Feed feed={feed} focus={focus} sleep={stageFile(host?.stageUrl, 'characters', character, 'art/sleep.webp')} />
+            {show?.onAir && show.turnFailure && <section className="dl-query-card" role="alert">
+              <h3>这次回应没有完成</h3>
+              <p>{show.turnFailure.kind === 'store_unavailable'
+                ? '门店资料当前不可用。请新开直播会话，或下播后重新开播。'
+                : show.turnFailure.kind === 'missing_credential'
+                  ? '模型缺少凭据。请在宿主的 Models 页面配置当前模型的凭据，然后在本场重新发送消息。'
+                  : '主播回合出错。请打开直播会话查看原因，修复后在本场重新发送消息。'}</p>
+              {show.turnFailure.kind === 'store_unavailable' && show.brainSession && <button className="dl-link" disabled={busy} onClick={() => startShow(show.rehearsal ? 'rehearsal' : 'platform', show.brainSession!)}>新开直播会话</button>}
+              {show.turnFailure.kind !== 'store_unavailable' && show.brainSession && <button className="dl-link" onClick={() => svc?.uiWorkspace.openSession(show.brainSession!)}>打开直播会话查看 →</button>}
+            </section>}
             <section className="dl-query-card" aria-label="查询状态与来源">
               <h3>查询状态与来源</h3>
               <QueryEvidence query={show?.query} />
@@ -1110,11 +1160,16 @@ export function Console() {
               <p>凭据：{host?.queryCredential === 'error' ? '读取失败' : (secrets.glm ?? (host?.queryCredential === 'configured')) ? '已配置' : '未配置'}；服务：{host?.queryService === 'available' ? '上次可用' : host?.queryService === 'incompatible' ? '返回不兼容' : '未验证'}</p>
               <h4>B 站视频点播（本机彩排）</h4>
               <p className="dl-hint">默认关闭。开启后本机彩排的主播可以匿名搜索、播放、停止 B 站公开视频（只读公开访问，不使用开播账号，也没有公屏发送、私信等账号操作）。只在未开始直播时可改；正式 B 站和抖音直播场次不提供这个开关的能力。</p>
-              <label><input type="checkbox" checked={settings?.rehearsalVideoEnabled ?? false} disabled={busy || !host?.runtime?.localRehearsal} onChange={(event) => { const enabled = event.target.checked; run(async () => { await api('settings', { rehearsalVideoEnabled: enabled }); await refresh(); }); }} /> 启用 B 站视频点播</label>
-              {!host?.runtime?.localRehearsal && <p className="dl-hint">只在 DSH_LIVESTREAM_LOCAL_REHEARSAL=1 的本机彩排里可用。</p>}
+              <label><input type="checkbox" checked={settings?.rehearsalVideoEnabled ?? false} disabled={busy} onChange={(event) => { const enabled = event.target.checked; run(async () => { await api('settings', { rehearsalVideoEnabled: enabled }); await refresh(); }); }} /> 启用 B 站视频点播</label>
+              <p className="dl-hint">FEAT-023：开关本身随时可存；能力只在本机彩排的场次里生效（媒体来源与观众来源互相独立），正式 B 站和抖音直播场次不提供这个开关的能力。</p>
+              <h4>示例工具（文本变换）</h4>
+              <p className="dl-hint">默认关闭。开启后本场主播多一个公开示例工具 <code>example_text_transform</code>：只在本机做文本变换，不访问网络、不改变任何设置，也不需要平台账号。使用方法见公开贡献指南里的示例工具说明。</p>
+              <label><input type="checkbox" checked={settings?.exampleToolEnabled ?? false} disabled={busy} onChange={(event) => { const enabled = event.target.checked; run(async () => { await api('settings', { exampleToolEnabled: enabled }); await refresh(); }); }} /> 启用示例文本变换工具</label>
             </section>
             <section className="dl-editor-card dl-settings-group" id="livestream-settings-platform" hidden={settingsGroup !== 'platform'} tabIndex={-1}>
+            <label><input type="checkbox" checked={settings?.exampleSourceEnabled ?? false} disabled={busy} onChange={(event) => choose({ exampleSourceEnabled: event.target.checked })} /> 启用本地示例来源（只用于本机彩排）</label>
             <h3>平台与公屏</h3>
+            {sourceSettings('settings')}
             {host?.publicChatSettings && <PublicChatSettingsPanel saved={host.publicChatSettings} targetKey={publicChatTarget(host)} onView={readPublicChat} onAction={publicChatAction} onSave={async (value) => {
               const target = publicChatTarget(host);
               const updated = await api('settings', { publicChat: value });
@@ -1187,15 +1242,17 @@ export function Console() {
   );
 }
 
-/** 等推流准备好：推上了返回；出错、取消就抛出（人脸认证最多等 5 分钟，宿主那边会超时） */
-async function waitBroadcast(): Promise<void> {
+/** 等本次会话推上流；其他会话的推流状态不放行这次开场。 */
+async function waitBroadcast(sessionId: string): Promise<void> {
   const deadline = Date.now() + 7 * 60_000;
   await new Promise((r) => setTimeout(r, 1200));
   while (Date.now() < deadline) {
     const bc = live.broadcast;
-    if (bc?.phase === 'streaming') return;
-    if (bc?.phase === 'error') throw new Error(bc.error ?? '推流失败');
-    if (bc?.phase === 'idle' || bc?.phase === 'stopping') throw new Error('推流取消了');
+    if (bc?.sessionId === sessionId) {
+      if (bc.phase === 'streaming') return;
+      if (bc.phase === 'error') throw new Error(bc.error ?? '推流失败');
+      if (bc.phase === 'idle' || bc.phase === 'stopping') throw new Error('推流取消了');
+    }
     await new Promise((r) => setTimeout(r, 500));
   }
   throw new Error('等推流等太久了');
@@ -1332,7 +1389,11 @@ function FaceModal({ qr, onCancel }: { qr: string; onCancel: () => void }) {
   );
 }
 
-function OwnerSay({ onAir }: { onAir: boolean }) {
+function OwnerSay({ show }: { show: ShowStatus | null }) {
+  const onAir = !!show?.onAir;
+  const currentShow = useRef(show);
+  currentShow.current = show;
+  const [shareMessage, setShareMessage] = useState('');
   const [text, setText] = useState('');
   const [busy, error, run] = useBusy();
   const send = () => run(async () => {
@@ -1340,12 +1401,23 @@ function OwnerSay({ onAir }: { onAir: boolean }) {
     await api('owner', { text });
     setText('');
   });
+  const share = () => run(async () => {
+    setShareMessage('');
+    await shareGameSummary(currentShow.current, () => currentShow.current, async () => {
+      const res = await fetch('/api/dsh-game/state', { cache: 'no-store' });
+      if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? '没有读取游戏状态的权限' : '游戏状态不可用，请确认游戏插件已启用');
+      return res.json();
+    }, (input) => api('owner/game-summary', input));
+    setShareMessage('已分享当前游戏概要');
+  });
   return (
     <div className="dl-dock-body">
       <div className="dl-row">
         <input value={text} placeholder={onAir ? '比如：给大家讲讲你今天学到的东西' : '开播以后才能跟她说话'} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') send(); }} />
         <button className="dl-send" disabled={busy || !onAir || !text.trim()} onClick={send}>说</button>
       </div>
+      <button disabled={busy || !onAir} onClick={share}>把当前游戏状态告诉主播</button>
+      {shareMessage && <p className="dl-hint">{shareMessage}</p>}
       {error && <p className="dl-error">{error}</p>}
     </div>
   );
@@ -1408,7 +1480,7 @@ function Feed({ feed, focus, sleep }: { feed: FeedRow[]; focus: Set<string>; sle
               ? <span className="dl-feed-avatar dl-her-avatar">鲸</span>
               : <span className="dl-feed-avatar" style={{ '--h': hue(r.name) } as React.CSSProperties}>{[...r.name][0] ?? '?'}</span>}
             <div className="dl-feed-main">
-              <span className="dl-feed-name">{r.kind === 'her' ? '她' : r.name}{focused && <em>她在回</em>}{r.yuan ? <b>¥{r.yuan}</b> : null}</span>
+              <span className="dl-feed-name">{r.kind === 'her' ? '她' : r.name}{r.origin && <em className="dl-feed-origin">{r.origin === 'simulated' ? '模拟' : '示例'}</em>}{focused && <em>她在回</em>}{r.yuan ? <b>¥{r.yuan}</b> : null}</span>
               <span className="dl-feed-text">{r.text}</span>
             </div>
           </div>
@@ -1418,9 +1490,12 @@ function Feed({ feed, focus, sleep }: { feed: FeedRow[]; focus: Set<string>; sle
   );
 }
 
-function Simulator({ douyin }: { douyin: boolean }) {
+function Simulator({ douyin, exampleEnabled, sessionId }: { douyin: boolean; exampleEnabled: boolean; sessionId: string | null | undefined }) {
   const [name, setName] = useState('测试观众');
   const [text, setText] = useState('');
+  const [exampleRoom, setExampleRoom] = useState('sample-room');
+  const [exampleViewer, setExampleViewer] = useState('viewer-1');
+  const [exampleEvent, setExampleEvent] = useState('event-1');
   const [gift, setGift] = useState('小心心');
   const [giftCount, setGiftCount] = useState('1');
   const [busy, error, run] = useBusy();
@@ -1438,6 +1513,17 @@ function Simulator({ douyin }: { douyin: boolean }) {
         <input value={text} onChange={(e) => setText(e.target.value)} placeholder="弹幕内容（醒目留言也用这里的字）" onKeyDown={(e) => { if (e.key === 'Enter' && text.trim()) send('chat'); }} />
         <button className="dl-send" disabled={busy || !text.trim()} onClick={() => send('chat')}>发弹幕</button>
       </div>
+      {exampleEnabled && <div className="dl-sim">
+        <p>本地示例来源（不连接平台）</p>
+        <div className="dl-row">
+          <input aria-label="示例房间 ID" value={exampleRoom} onChange={(e) => setExampleRoom(e.target.value)} />
+          <input aria-label="示例观众 ID" value={exampleViewer} onChange={(e) => setExampleViewer(e.target.value)} />
+          <input aria-label="示例原事件 ID" value={exampleEvent} onChange={(e) => setExampleEvent(e.target.value)} />
+          <button disabled={busy || !sessionId || !text.trim() || !name.trim() || !exampleRoom.trim() || !exampleViewer.trim() || !exampleEvent.trim()}
+            onClick={() => run(() => api('example-source', { sessionId, roomId: exampleRoom, viewerId: exampleViewer, eventId: exampleEvent, name, text }))}>发送示例弹幕</button>
+        </div>
+        <p className="dl-hint">每条新消息请更换原事件 ID；仅当前本机彩排接收。</p>
+      </div>}
       <div className="dl-sim">
         <span>礼物</span>
         {douyin ? (
@@ -1573,6 +1659,11 @@ export const CONSOLE_CSS = STAGE_DESIGN_CSS + `
 .dl-room .dl-primary:hover:not(:disabled){background:linear-gradient(100deg,#ff7d9c,#ffa0c2);border-color:transparent}
 .dl-go-dot{width:9px;height:9px;border-radius:50%;background:#fff;animation:dl-rec 1.6s ease-out infinite}
 .dl-room .dl-danger{color:light-dark(#d42d52,#ffd9e0);background:rgba(255,77,109,.14);border-color:rgba(255,120,140,.45)}
+/* FEAT-023：本机彩排入口与状态 */
+.dl-room .dl-rehearsal-start{color:var(--dl-dim);background:transparent;border-color:var(--dl-line)}
+.dl-room .dl-rehearsal-start:hover:not(:disabled){color:var(--dl-text);border-color:var(--dl-blue)}
+.dl-pill-rehearsal{color:var(--dl-blue)}
+.dl-rehearsal-hint{margin:0 0 4px}
 
 /* 开播前准备 */
 .dl-checklist{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 16px;border-radius:16px;background:linear-gradient(100deg,rgba(63,163,255,.1),rgba(255,127,168,.08));border:1px solid rgba(63,163,255,.2)}
@@ -1680,6 +1771,7 @@ export const CONSOLE_CSS = STAGE_DESIGN_CSS + `
 .dl-feed-main{display:flex;flex-direction:column;align-items:flex-start;min-width:0;flex:1}
 .dl-feed-name{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--dl-faint);max-width:100%;white-space:nowrap;overflow:hidden}
 .dl-feed-name em{font-style:normal;font-size:10px;font-weight:700;padding:0 7px;border-radius:999px;color:#fff;background:var(--dl-blue)}
+.dl-feed-name em.dl-feed-origin{color:var(--dl-faint);background:transparent;border:1px solid var(--dl-line);padding:0 5px}
 .dl-feed-name b{color:var(--dl-gold);font-family:var(--dl-mono)}
 .dl-feed-text{max-width:100%;box-sizing:border-box;padding:6px 11px;border-radius:4px 14px 14px 14px;background:var(--dl-surface-2);word-break:break-word}
 .dl-k-her{flex-direction:row-reverse}
@@ -1715,6 +1807,7 @@ export const CONSOLE_CSS = STAGE_DESIGN_CSS + `
 .dl-check{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dl-dim);margin:8px 0 2px}
 .dl-check input{flex:none}
 .dl-room-control .dl-check{flex:1 1 210px}
+.dl-room-control > .dl-check{flex:0 0 auto}
 .dl-room-control .dl-check input{flex:none}
 .dl-tag{font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--dl-line);color:var(--dl-faint)}
 .dl-ok-tag{color:light-dark(#1f9e68,#5fe0a8);border-color:rgba(95,224,168,.45)}

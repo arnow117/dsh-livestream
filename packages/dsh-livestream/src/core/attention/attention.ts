@@ -21,7 +21,9 @@ import type {
   LiveMembershipEvent,
   LiveSuperChatEvent,
   LiveUser,
+  LiveEventOrigin,
 } from '../live';
+import { eventOrigin } from '../live';
 import { sanitizeChat } from '../safety';
 import { chatFeatures, type ChatFeatures } from './features';
 import { registerPickComposition, type ChatPick, type RoomHeat, type Topic, type TopicBody } from './topics';
@@ -106,6 +108,10 @@ interface UserMemory {
 
 const GUARD_TAG: Record<number, string> = { 1: '总督', 2: '提督', 3: '舰长' };
 
+function audienceKey(event: LiveEvent, uid: string): string {
+  return JSON.stringify([eventOrigin(event), event.platform, uid]);
+}
+
 export interface AttentionSnapshot {
   heat: RoomHeat;
   /** 有没有人在看 */
@@ -127,11 +133,11 @@ export class LiveAttention {
   private superchats: LiveSuperChatEvent[] = [];
   private bigThanks = new Map<string, LiveGiftEvent | LiveMembershipEvent>();
   private smallGifts = new Map<string, LiveGiftEvent>();
-  private enters: Array<{ user: LiveUser; at: number }> = [];
+  private enters: Array<{ user: LiveUser; uid: string; at: number }> = [];
   private follows: Array<{ user: LiveUser; at: number }> = [];
   /** 主人用主播号发的弹幕（搭档说话，走 owner 话题） */
   private ownerChats: string[] = [];
-  private trendHits = new Map<string, Array<{ uid: string; text: string; at: number }>>();
+  private trendHits = new Map<string, Array<{ uid: string; text: string; at: number; origin: LiveEventOrigin }>>();
   private trendCooldown = new Map<string, number>();
 
   private users = new Map<string, UserMemory>();
@@ -183,7 +189,7 @@ export class LiveAttention {
           this.smallGifts.set(event.id, event);
         }
         break;
-      case 'enter': this.observeEnter(event.user, now); break;
+      case 'enter': this.observeEnter(event, now); break;
       case 'follow': if (!isUpdate && !this.isOwner(event.user)) this.follows.push({ user: event.user, at: now }); break;
       default: break;
     }
@@ -311,9 +317,9 @@ export class LiveAttention {
 
   private observeChat(event: LiveChatEvent, now: number): void {
     const clean = sanitizeChat(event);
-    const uid = clean.uid;
+    const uid = audienceKey(event, clean.uid);
     // 主人用主播号发弹幕：是搭档在跟她说话，不是观众
-    if (this.isOwner(event.user)) {
+    if (eventOrigin(event) === 'platform' && this.isOwner(event.user)) {
       if (clean.text && !event.emoteOnly) this.ownerChats.push(clean.text);
       return;
     }
@@ -325,11 +331,11 @@ export class LiveAttention {
     // 刷屏统计算上表情和「哈哈哈」：它们单条没内容，但很多人一起刷就是氛围
     if (features.trendKey) {
       const hits = this.trendHits.get(features.trendKey) ?? [];
-      hits.push({ uid, text: clean.text, at: now });
+      hits.push({ uid, text: clean.text, at: now, origin: eventOrigin(event) });
       this.trendHits.set(features.trendKey, hits);
     }
     // 先接了这个人的话，就不用再单独欢迎他
-    this.enters = this.enters.filter((e) => (e.user.id || e.user.name) !== uid);
+    this.enters = this.enters.filter((e) => e.uid !== uid);
 
     if (event.emoteOnly || clean.riskFlags.length || !clean.text) return;
 
@@ -424,7 +430,7 @@ export class LiveAttention {
         const uids = new Set(hits.map((h) => h.uid));
         // 刷屏的那几条不再单独回
         this.chats = this.chats.filter((c) => !(uids.has(c.uid) && c.features.trendKey === key));
-        return { kind: 'trend', key, samples: [...new Set(hits.map((h) => h.text))].slice(0, 3), users };
+        return { kind: 'trend', key, samples: [...new Set(hits.map((h) => h.text))].slice(0, 3), users, origins: [...new Set(hits.map((h) => h.origin))] };
       },
     };
   }
@@ -464,13 +470,15 @@ export class LiveAttention {
     return !!this.anchorId && user.id === this.anchorId;
   }
 
-  private observeEnter(user: LiveUser, now: number): void {
-    const uid = user.id || user.name;
-    if (!uid || user.masked || this.isOwner(user)) return;
+  private observeEnter(event: LiveEvent, now: number): void {
+    const user = event.user;
+    const rawUid = user.id || user.name;
+    const uid = audienceKey(event, rawUid);
+    if (!rawUid || user.masked || (eventOrigin(event) === 'platform' && this.isOwner(user))) return;
     const known = this.users.has(uid);
     this.remember(uid, now);
     if (known) return; // 本场来过的不再欢迎
-    this.enters.push({ user, at: now });
+    this.enters.push({ user, uid, at: now });
   }
 
   private welcomeCandidate(heat: RoomHeat, now: number): { priority: number; build: () => TopicBody } | null {
@@ -485,7 +493,7 @@ export class LiveAttention {
       build: () => {
         const ranked = eligible.sort((a, b) => notability(b.user) - notability(a.user));
         this.enters = [];
-        for (const e of ranked) this.greeted.add(e.user.id || e.user.name);
+        for (const e of ranked) this.greeted.add(e.uid);
         return { kind: 'welcome', users: ranked.slice(0, 3).map((e) => e.user), more: Math.max(0, ranked.length - 3) };
       },
     };

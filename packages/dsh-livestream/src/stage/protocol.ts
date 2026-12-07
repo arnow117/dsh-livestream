@@ -13,6 +13,20 @@ import type { StageDesignSnapshot } from '../shared/stageDesign';
 
 export const STAGE_PROTOCOL = 1;
 export const OWNED_OUTPUT_PROTOCOL = 'owned-live-v1';
+export const MANAGED_STAGE_PROTOCOL = 'managed-stage-v1';
+
+export interface ManagedStageReceipt {
+  protocol: typeof MANAGED_STAGE_PROTOCOL;
+  receiptId: string;
+  watcherId: string;
+  epoch: string;
+  turn: string;
+  sayId: string;
+  nonce: string;
+  subtitle: 'cleared' | 'never_rendered';
+  audio: 'ended' | 'stopped' | 'not_started' | 'failed';
+}
+
 
 export interface StageOutputOwner {
   epoch: string;
@@ -214,21 +228,22 @@ export type StageLiveEvent = (
   | { kind: 'superchat'; id: string; user: StageUser; text: string; yuan: number }
   | { kind: 'membership'; id: string; user: StageUser; level: string; count: number }
   | { kind: 'enter' | 'follow'; id: string; user: StageUser }
-) & { platform?: 'bilibili' | 'douyin'; valueKnown?: boolean };
+) & { platform?: 'bilibili' | 'douyin'; valueKnown?: boolean; origin?: 'simulated' | 'example'; example?: { roomId: string; viewerId: string; eventId: string } };
 
 /** 大脑现在在干什么：舞台上「正在想…」的提示用 */
 export type BrainState = 'off' | 'listening' | 'thinking' | 'speaking' | 'away';
 
 export type StageEvent =
   /** build：舞台页代码的版本（插件更新后变）；连上时先发。design：主人保存的舞台设计（REQ-023），没有配置时省略 */
-  | { v: 1; type: 'hello'; character: CharacterManifest; template: TemplateManifest; design?: StageDesignSnapshot; build?: string; outputEpoch?: string | null; watcherId?: string; at: number }
+  | { v: 1; type: 'hello'; character: CharacterManifest; template: TemplateManifest; design?: StageDesignSnapshot; build?: string; outputEpoch?: string | null; watcherId?: string; managedProtocol?: typeof MANAGED_STAGE_PROTOCOL; at: number }
   /** 舞台设计保存了：舞台页就地更新（不重载、不动播放）；完整快照按 revision 对齐 */
+  | { v: 1; type: 'stage-heartbeat'; watcherId: string; at: number }
   | { v: 1; type: 'stage-design'; design: StageDesignSnapshot; at: number }
   /**
    * 她说一句话。timeline：逐字时间（音频里的毫秒 → 亮到第几个字），字幕按实际播放位置走；
    * 没有时（没语音、旧版身体）按 estimateMs 匀速走
    */
-  | { v: 1; type: 'say'; id: string; text: string; mood: string; audio: string | null; estimateMs: number; timeline?: Array<{ chars: number; atMs: number }>; speaker?: string; owner?: StageOutputOwner; at: number }
+  | { v: 1; type: 'say'; id: string; text: string; mood: string; audio: string | null; estimateMs: number; timeline?: Array<{ chars: number; atMs: number }>; speaker?: string; owner?: StageOutputOwner; managed?: { protocol: typeof MANAGED_STAGE_PROTOCOL; watcherId: string; nonce: string }; at: number }
   | { v: 1; type: 'invalidate'; owner: StageOutputOwner; at: number }
   | { v: 1; type: 'output'; epoch: string | null; at: number }
   | { v: 1; type: 'brain'; state: BrainState; detail?: string; at: number }

@@ -31,6 +31,7 @@ const fixture = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/stage/store', () => ({
+  confirmManagedDom: () => {},
   assetUrl: (_kind: string, id: string, file: string) => `/pkg/${id}/${file}`,
   connect: () => {},
   preview: false,

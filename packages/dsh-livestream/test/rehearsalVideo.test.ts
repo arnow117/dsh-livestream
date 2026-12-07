@@ -289,14 +289,15 @@ describe('rehearsal anonymous bilibili video request (FEAT-022)', () => {
       expect(text).toContain('stop_video');
       expect(text).toContain('匿名搜索可能没有结果或暂不可用');
       expect(text).toContain('BV');
-      // 抖音彩排分支（首条旅程）：同样的能力说明；禁用清单不再和点播能力自相矛盾
+      // 保存抖音平台时依然是本机彩排，并使用相同的可信能力说明
       runtime.updateSettings({ livePlatform: 'douyin', douyinRoomId: '123' });
       expect(await runtime.hooks.push(SESSION, '点播一个视频')).toBe(true);
       text = (liveAgent as any).followup.mock.calls.at(-1)?.[0].content[0].text as string;
-      expect(text).toContain('抖音只读接入 / 本地舞台');
+      expect(text).toContain('本机彩排');
+      expect(text).toContain('没有真实平台房间');
+      expect(text).not.toContain('抖音只读接入 / 本地舞台');
       expect(text).toContain('本场开启了 B 站视频点播');
       expect(text).not.toContain('不使用 B 站、');
-      expect(text).toContain('不使用 B 站账号工具');
       expect(text).not.toContain('社交、视频');
       expect(text.includes('本场未开启 B 站视频点播')).toBe(false);
     } finally {
@@ -665,7 +666,8 @@ describe('rehearsal anonymous bilibili video request (FEAT-022)', () => {
       expect(active).not.toContain('、视频、');
       // 判定以本场状态为准：未开启的会话恢复原句
       runtime.updateSettings({ rehearsalVideoEnabled: false });
-      expect(sectionText!({ signal })).toBe(personaText);
+      expect(sectionText!({ signal })).toContain('本场未开启 B 站视频点播');
+      expect(sectionText!({ signal })).not.toContain('search_videos');
     } finally {
       runtime.show.endLiveImmediately();
       releaseShow();

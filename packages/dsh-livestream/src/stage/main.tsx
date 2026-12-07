@@ -5,12 +5,12 @@
  * 主画布整组等比挪动缩放（模板排布不变），PC 视频独立适配、不裁切输入；都没改时和原来逐像素一致。
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { arrange, designRegions, forcedEditorMode, widgetDesignOf, type Mode, type Slot } from './layout';
 import type { WidgetType } from './protocol';
 import type { StageState } from './store';
-import { assetUrl, connect, currentWatcherId, preview, registerLocalStageCommand, registerLocalStageInvalidate, subscribe, token, unlockAudio } from './store';
+import { assetUrl, confirmManagedDom, connect, currentWatcherId, preview, registerLocalStageCommand, registerLocalStageInvalidate, subscribe, token, unlockAudio } from './store';
 import { registerLocalStageDisconnect } from '../shared/localStage';
 import { designAssetUrl, designOf, lookOf } from './layout';
 import {
@@ -239,7 +239,9 @@ function Stage() {
     if (!slot) notifyTrialFailed('当前布局没有可用的画面位', localStage.trial.generation);
   }, [localStage.trial.state, localStage.trial.generation, trialMode, trialWantedType, slots]);
   // 字幕和终端摆在同一块（看视频、玩游戏的布局）：她说话时（和字幕退场那一会儿）只露字幕，说完换回终端
-  const [speaking] = useLinger(line, SUBTITLE_LINGER_MS);
+  const [lingeredSpeaking] = useLinger(line, SUBTITLE_LINGER_MS);
+  const speaking = !line && lingeredSpeaking?.managed ? null : lingeredSpeaking;
+  useLayoutEffect(() => { confirmManagedDom(); });
   const subtitle = slots.find((s) => s.type === 'subtitle' && !s.hidden);
   const sharesSubtitle = (p: Slot) => p.type === 'terminal' && !!subtitle && overlaps(p, subtitle);
   const { width, height } = useViewport();

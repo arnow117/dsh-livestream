@@ -5,6 +5,23 @@
 
 export type LivePlatform = 'bilibili' | 'douyin';
 
+/**
+ * 事件来源（FEAT-023）：真实平台订阅、本机模拟观众、本地示例来源。
+ *
+ * 缺省按 'platform' 解释——只有宿主自己注入的输入才带其它取值。这样平台适配器
+ * 不必改动，而下游（话题、能力说明、界面）能分清「这条弹幕来自真实观众还是
+ * 本机模拟」，模拟输入因此不能当作真实观众身份或真实来源证明。
+ */
+export type LiveEventOrigin = 'platform' | 'simulated' | 'example';
+
+/** 缺省来源：真实平台订阅。 */
+export const PLATFORM_ORIGIN: LiveEventOrigin = 'platform';
+
+/** 事件的来源判定；未标注的按真实平台处理。 */
+export function eventOrigin(event: { origin?: LiveEventOrigin }): LiveEventOrigin {
+  return event.origin ?? PLATFORM_ORIGIN;
+}
+
 export interface LiveUser {
   /** 平台内的用户 id；平台隐藏身份时为空串 */
   id: string;
@@ -24,6 +41,10 @@ interface LiveEventBase {
   /** 同一条事件的稳定 id：礼物连击合并后仍沿用第一条的 id */
   id: string;
   platform: LivePlatform;
+  /** 来源标记：缺省按真实平台处理；模拟与示例输入必须显式标注 */
+  origin?: LiveEventOrigin;
+  /** 原始示例身份；绝不作为平台身份或发送凭据。 */
+  example?: { roomId: string; viewerId: string; eventId: string };
   /** 毫秒时间戳 */
   ts: number;
   user: LiveUser;

@@ -38,11 +38,13 @@ describe('platform tool selection', () => {
     await rm(dir, { recursive: true, force: true });
   });
   it('removes Bili tools, rejects retained references, then restores tools on Bili', async () => {
-    const oldTools = [...tools.values()].filter((tool) => !['show_stats', 'weather_lookup', 'public_search', 'list_live_products', 'get_live_product'].includes(tool.name));
+    // 平台无关的工具（不随抖音只读接入摘除）：示例工具与查询、商品、统计工具一样。
+    const generalTools = ['show_stats', 'weather_lookup', 'public_search', 'list_live_products', 'get_live_product', 'example_text_transform'];
+    const oldTools = [...tools.values()].filter((tool) => !generalTools.includes(tool.name));
     expect(oldTools.length).toBeGreaterThan(10);
     runtime.show.setPlatform('douyin');
     runtime.updateSettings({ livePlatform: 'douyin' });
-    expect([...installed.keys()]).toEqual(['weather_lookup', 'public_search', 'list_live_products', 'get_live_product', 'show_stats']);
+    expect([...installed.keys()]).toEqual(['weather_lookup', 'public_search', 'list_live_products', 'get_live_product', 'example_text_transform', 'show_stats']);
     for (const when of conditions.values()) expect(await when({ agent: { session: { id: 'live' } }, signal: new AbortController().signal })).toBe(false);
     const fetch = vi.spyOn(globalThis, 'fetch');
     try {
@@ -54,6 +56,7 @@ describe('platform tool selection', () => {
     runtime.show.setPlatform('bilibili');
     runtime.updateSettings({ livePlatform: 'bilibili' });
     expect(installed.has('view_profile')).toBe(true);
-    expect(await installed.get('read_dm').execute({ who: '1234' })).toContain('请先连接 B 站直播间');
+    // A retained/direct tool reference without a current authorized turn is rejected.
+    expect(await installed.get('read_dm').execute({ who: '1234' })).toContain('当前回合不能使用');
   });
 });

@@ -1,9 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { DEFAULT_LIVE_PERSONA } from '../shared/operations';
 import type { LiveProduct, OperationsSave, OperationsView } from '../shared/operations';
+import type { SessionContextStateView } from '../shared/sessionContext';
 
 type Active = { sessionId: string; script: OperationsView['script']; productId: string | null } | null;
-type ResponseView = { ok: boolean; operations: OperationsView; active: Active; error?: string };
+type StoreItem = LiveProduct & { productId: string; priceFen: number | null; onSale: boolean; editUrl: string | null };
+type ResponseView = { ok: boolean; operations: OperationsView; active: Active; catalog?: { status: 'local' | 'bound' | 'unavailable'; storeId?: string; bindingId?: string; bindingRevision?: number }; selectionAvailable?: boolean; error?: string;
+  plan?: { ids: string[]; currentId: string | null }; sessionContext?: SessionContextStateView;
+  nativeSession?: { status: 'none' | 'unverified' | 'verified'; sessionId?: string; cwd?: string };
+  roles?: { status: 'available' | 'unavailable'; greetingAvailable?: boolean; salesAvailable?: boolean; greetingLoaded: boolean; salesLoaded: boolean };
+};
+
+function roleStatus(available: boolean, loaded: boolean | undefined): string {
+  if (!available) return '不可用';
+  return loaded ? '已加载' : '可用，尚未加载';
+}
 
 export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'script', hidden = false }: { voice?: React.ReactNode; stageDesign?: React.ReactNode; stage?: React.ReactNode; initialTab?: 'script' | 'products' | 'voice' | 'stage'; hidden?: boolean }) {
   const [view, setView] = useState<ResponseView | null>(null);
@@ -13,6 +24,8 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
   const [items, setItems] = useState<LiveProduct[]>([]);
   const [tab, setTab] = useState<'script' | 'products' | 'voice' | 'stage'>(initialTab);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showIds, setShowIds] = useState<string[]>([]);
+  const [currentId, setCurrentId] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [readState, setReadState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -32,6 +45,7 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
     readController.current = controller;
     reading.current = true;
     setReadState('loading');
+    setView(null);
     setMessage('');
     try {
       const response = await fetch('/api/dsh-livestream/operations', { signal: controller.signal });
@@ -39,8 +53,10 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
       if (!response.ok || !result.ok) throw new Error(result.error || '读取运营资料失败');
       if (!mounted.current || sequence !== readSequence.current || controller.signal.aborted) return;
       setView(result);
+      setShowIds(result.plan?.ids ?? []); setCurrentId(result.plan?.currentId ?? '');
       if (!scriptDirty.current) { setScript(result.operations.script.text); setOpening(result.operations.script.opening ?? ''); setPersona(result.operations.script.persona ?? ''); }
-      if (!productsDirty.current) setItems(result.operations.products.items);
+      if (result.catalog && result.catalog.status !== 'local') { productsDirty.current = false; setItems(result.operations.products.items); }
+      else if (!productsDirty.current) setItems(result.operations.products.items);
       setReadState('ready');
       if (scriptDirty.current || productsDirty.current) setMessage('已重新读取，未保存草稿已保留，请核对后保存。');
     } catch (error) {
@@ -54,7 +70,10 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
   useEffect(() => {
     mounted.current = true;
     void load();
-    return () => { mounted.current = false; readSequence.current++; readController.current?.abort(); };
+    const refresh = () => { if (document.visibilityState === 'visible') void load(); };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => { mounted.current = false; readSequence.current++; readController.current?.abort(); window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh); };
   }, []);
   const save = async (body: OperationsSave) => {
     if (saving.current || reading.current || readState !== 'ready') return;
@@ -82,6 +101,18 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
       if (mounted.current) setBusy(false);
     }
   };
+  const saveShowProducts = async () => {
+    if (!view?.catalog || view.catalog.status !== 'bound' || busy || reading.current) return;
+    setBusy(true); setMessage('');
+    try {
+      const key = `${view.catalog.bindingId}:${view.catalog.bindingRevision}`;
+      const response = await fetch('/api/dsh-livestream/operations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ domain: 'show-products', ids: showIds, currentId: currentId || null, key, revision: view.operations.products.revision }) });
+      const result = await response.json() as ResponseView;
+      if (!response.ok || !result.ok) throw new Error(result.error || '选品保存失败');
+      setMessage('本场选品已更新。');
+    } catch (error) { setMessage((error as Error).message); }
+    finally { setBusy(false); }
+  };
   const locked = busy || readState !== 'ready' || !view;
   const change = (index: number, patch: Partial<LiveProduct>) => {
     if (reading.current || saving.current) return;
@@ -90,12 +121,20 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
   };
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
   const selectedIndex = selected ? items.findIndex((item) => item.id === selected.id) : -1;
+  const roles = view?.roles;
+  const bundleAvailable = roles?.status === 'available';
   return <section className="dl-operations" aria-labelledby="operations-title" style={hidden ? { display: 'none' } : undefined}>
     <nav className="dl-operations-nav" aria-label="运营内容"><h2 id="operations-title">运营后台</h2>
       {([['script', '直播话术'], ['products', '商品列表'], ['voice', '我的音色'], ['stage', '舞台与互动']] as const).map(([id, title]) => <button key={id} onClick={() => setTab(id)} aria-pressed={tab === id}>{title}</button>)}
     </nav>
     <div className="dl-operations-content">
     {readState === 'loading' && <p role="status">正在读取运营资料…</p>}
+    {view?.catalog && <div className="dl-editor-card" aria-label="门店与会话状态">
+      <p>当前门店：{view.catalog.status === 'bound' ? view.catalog.storeId : view.catalog.status === 'local' ? '未绑定' : '不可用'}</p>
+      <p>迎宾岗位：{roleStatus(roles?.greetingAvailable ?? bundleAvailable, roles?.greetingLoaded)}；导购岗位：{roleStatus(roles?.salesAvailable ?? bundleAvailable, roles?.salesLoaded)}</p>
+      <p>下场工作目录：{view.sessionContext?.saved?.config.enabled && view.sessionContext.saved.config.cwd ? view.sessionContext.saved.config.cwd : '默认工作区'}</p>
+      <p>实际会话目录：{view.nativeSession?.status === 'verified' ? view.nativeSession.cwd : view.nativeSession?.status === 'unverified' ? '待核实' : '尚无会话'}</p>
+    </div>}
     {tab === 'script' ? <div className="dl-editor-card">
       <h2>直播话术</h2><p className="dl-hint">保存后下一场生效；当前场继续使用开播时的版本。</p>
       <div className="dl-version-row"><div><span>本场使用</span><strong>{view?.active ? `话术 v${view.active.script.revision}` : '未开场'}</strong></div><div><span>下一场使用</span><strong>话术 v{view?.operations.script.revision ?? '—'}</strong></div></div>
@@ -109,6 +148,23 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
       <p className="dl-hint">可填开场、重点话题、表达方式和收尾。</p>
       <div className="dl-row"><button className="dl-primary" disabled={locked} onClick={() => { if (view) void save({ domain: 'script', expectedRevision: view.operations.script.revision, text: script, opening, persona }); }}>保存给下一场</button>
       <button disabled={locked} onClick={() => { if (view && !reading.current && !saving.current) { setScript(view.operations.script.text); setOpening(view.operations.script.opening ?? ''); setPersona(view.operations.script.persona ?? ''); scriptDirty.current = false; setMessage('已恢复已保存话术。'); } }}>恢复已保存</button></div>
+    </div> : tab === 'products' && !view ? <div className="dl-editor-card"><h2>商品列表</h2><p>商品资料正在读取或不可用。</p><button disabled>新增商品</button><button disabled>保存商品</button></div> : tab === 'products' && view?.catalog?.status !== 'local' && view?.catalog ? <div className="dl-editor-card">
+      <h2>商品列表</h2>
+      {view.catalog.status === 'unavailable' ? <p role="status">门店商品暂不可用，请重新读取。</p> : <>
+        <p>门店线上商品 · 版本 {view.operations.products.revision}</p>
+        <ul>{(view.operations.products.items as StoreItem[]).map((item) => <li key={item.id}>
+          <label><input type="checkbox" checked={showIds.includes(item.id)} disabled={busy} onChange={(event) => {
+            const checked = event.target.checked;
+            setShowIds((ids) => checked ? [...ids, item.id] : ids.filter((id) => id !== item.id));
+            if (!checked && currentId === item.id) setCurrentId('');
+          }} /> 本场选品：<strong>{item.name}</strong> <span>规格 {item.id} · {item.details}</span></label>{' '}
+          {item.editUrl && <a href={item.editUrl} target="_blank" rel="noopener noreferrer">编辑商品</a>}
+        </li>)}</ul>
+        <label>当前讲解款 <select value={currentId} disabled={busy} onChange={(event) => setCurrentId(event.target.value)}>
+          <option value="">未选择</option>{view.operations.products.items.filter((item) => showIds.includes(item.id)).map((item) => <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>)}
+        </select></label>{' '}<button disabled={busy} onClick={() => void saveShowProducts()}>保存本场选品</button>
+      </>}
+      <button disabled={busy} onClick={() => void load()}>重新读取</button>
     </div> : tab === 'products' ? <div className="dl-editor-card">
       <div className="dl-editor-heading"><div><h2>商品列表</h2><p className="dl-hint">保存后的下一次查询使用新资料。资料缺项时 Agent 会说明。</p></div>
       <button disabled={locked || items.length >= 50} onClick={() => { if (!reading.current && !saving.current) { const item = { id: crypto.randomUUID(), name: '', aliases: [], details: '' }; productsDirty.current = true; setItems((old) => [...old, item]); setSelectedId(item.id); } }}>新增商品</button></div>
@@ -136,21 +192,35 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
 export function CurrentProduct() {
   const [view, setView] = useState<ResponseView | null>(null);
   const [message, setMessage] = useState('');
+  const sequence = useRef(0);
   useEffect(() => {
-    let current = true;
-    void fetch('/api/dsh-livestream/operations').then((response) => response.json()).then((value: ResponseView) => { if (current && value.ok) setView(value); }).catch(() => { if (current) setMessage('读取商品失败'); });
-    return () => { current = false; };
+    let mounted = true;
+    const load = async () => {
+      const seq = ++sequence.current;
+      setView(null);
+      try {
+        const response = await fetch('/api/dsh-livestream/operations', { cache: 'no-store' });
+        const value = await response.json() as ResponseView;
+        if (!response.ok || !value.ok) throw new Error('读取商品失败');
+        if (mounted && seq === sequence.current) { setView(value); setMessage(value.catalog?.status === 'unavailable' ? '门店商品不可用' : ''); }
+      } catch { if (mounted && seq === sequence.current) setMessage('读取商品失败'); }
+    };
+    const refresh = () => { if (document.visibilityState === 'visible') void load(); };
+    void load(); window.addEventListener('focus', refresh); document.addEventListener('visibilitychange', refresh);
+    return () => { mounted = false; sequence.current++; window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh); };
   }, []);
   const choose = async (id: string) => {
+    const seq = ++sequence.current;
     try {
       const response = await fetch('/api/dsh-livestream/operations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ domain: 'current-product', id: id || null }) });
       const result = await response.json() as ResponseView;
       if (!response.ok || !result.ok) throw new Error(result.error || '选择失败');
-      setView(result); setMessage('当前讲解商品已更新');
-    } catch (error) { setMessage((error as Error).message); }
+      if (seq === sequence.current) { setView(result); setMessage('当前讲解商品已更新'); }
+    } catch (error) { if (seq === sequence.current) { setView(null); setMessage((error as Error).message); } }
   };
-  return <div className="dl-field"><label>当前讲解商品 <select disabled={!view?.active} value={view?.active?.productId ?? ''} onChange={(event) => void choose(event.target.value)}>
-    <option value="">未选择</option>{view?.operations.products.items.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+  const selected = view?.active?.productId;
+  return <div className="dl-field"><label>当前讲解商品 <select disabled={!view?.active || view.catalog?.status === 'unavailable' || view.selectionAvailable === false} value={view?.operations.products.items.some((item) => item.id === selected) ? selected! : ''} onChange={(event) => void choose(event.target.value)}>
+    <option value="">未选择</option>{view?.operations.products.items.filter((item) => !view.plan || view.plan.ids.includes(item.id)).map((item) => <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>)}
   </select></label><p>用于理解“这款”，明确名称和常用叫法优先。</p>{message && <p role="status">{message}</p>}</div>;
 }
 

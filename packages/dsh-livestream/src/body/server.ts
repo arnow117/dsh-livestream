@@ -20,7 +20,7 @@ import { randomUUID } from 'node:crypto';
 import { LOCAL_STAGE_BODY_LIMIT, parseLocalStageAttachBody, parseLocalStageOriginHeader, parseLocalStageReattachBody, parseLocalStageReportBody, type LocalStageAttachBody, type LocalStageReattachBody, type LocalStageReportBody } from '../shared/localStage';
 import type { StageDesignSnapshot } from '../shared/stageDesign';
 import type { AssetType } from '../shared/stageDesign';
-import type { StageEvent } from '../stage/protocol';
+import { MANAGED_STAGE_PROTOCOL, OWNED_OUTPUT_PROTOCOL, type StageEvent } from '../stage/protocol';
 import type { Packs } from './packs';
 import type { Stage } from './stage';
 import { biliCdnTarget, fetchBiliTarget } from '../shared/biliTarget';
@@ -131,6 +131,18 @@ export class StageServer {
       return;
     }
     const path = url.pathname;
+    if (req.method === 'POST' && path === '/stage-output/ack') {
+      if (parseLocalStageOriginHeader(req.headers.origin) !== this.stageOrigin()) {
+        res.writeHead(401, JSON_HEADERS); res.end(JSON.stringify({ ok: false })); return;
+      }
+      if (!/^application\/(?:[\w!#$%&'*^.~-]+\+)?json(?:\s*;.*)?$/i.test(String(req.headers['content-type'] ?? ''))) {
+        res.writeHead(415, JSON_HEADERS); res.end(JSON.stringify({ ok: false })); return;
+      }
+      const body = await this.boundedJson(req);
+      if (!body.ok) { res.writeHead(body.reason === 'oversize' ? 413 : 400, JSON_HEADERS); res.end(JSON.stringify({ ok: false })); return; }
+      const ok = this.options.stage.acceptManagedReceipt(body.value);
+      res.writeHead(ok ? 200 : 409, JSON_HEADERS); res.end(JSON.stringify({ ok })); return;
+    }
     if (req.method === 'POST' && path === '/audio') {
       const result = url.searchParams.get('state');
       if (result === 'ended' || result === 'error') this.options.stage.audioResult(url.searchParams.get('id') ?? '', result, url.searchParams.get('watcher') ?? '');
@@ -255,14 +267,15 @@ export class StageServer {
     const c = this.options.packs.character(character);
     const t = this.options.packs.template(template);
     const watcherId = randomUUID();
+    const managed = url.searchParams.get('outputProtocol') === OWNED_OUTPUT_PROTOCOL && url.searchParams.get('managedProtocol') === MANAGED_STAGE_PROTOCOL;
     if (c && t) send({
       v: 1, type: 'hello', character: c, template: t, build: this.build, outputEpoch: this.options.stage.outputEpoch,
       ...(this.options.design ? { design: this.options.design() } : {}),
-      ...(url.searchParams.get('preview') !== '1' ? { watcherId } : {}), at: Date.now(),
+      ...(url.searchParams.get('preview') !== '1' ? { watcherId } : {}), ...(managed ? { managedProtocol: MANAGED_STAGE_PROTOCOL } : {}), at: Date.now(),
     });
     // ?preview=1：控制台里的预览，静音、不回执
-    const unsubscribe = this.options.stage.subscribe(send, url.searchParams.get('preview') !== '1', url.searchParams.get('outputProtocol') ?? undefined, watcherId);
-    const ping = setInterval(() => res.write(': ping\n\n'), 15_000);
+    const unsubscribe = this.options.stage.subscribe(send, url.searchParams.get('preview') !== '1', url.searchParams.get('outputProtocol') ?? undefined, watcherId, managed && c && t ? MANAGED_STAGE_PROTOCOL : undefined);
+    const ping = setInterval(() => { if (managed) send({ v: 1, type: 'stage-heartbeat', watcherId, at: Date.now() }); else res.write(': ping\n\n'); }, 15_000);
     req.on('close', () => {
       clearInterval(ping);
       unsubscribe();

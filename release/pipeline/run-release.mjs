@@ -31,6 +31,7 @@ import {
   diffDigests, digestTree, exists, git, readJson, run, sha256File, validateReleaseRecord,
   writeJsonAtomic, writeSha256Sums,
 } from './lib.mjs';
+import { assertNoPathLeaks } from './path-guard.mjs';
 
 
 const PIPELINE_ROOT = new URL('.', import.meta.url).pathname;
@@ -148,10 +149,11 @@ async function packageRelease(argv) {
   console.log(JSON.stringify(record));
 }
 
-/** 打包后的统一登记：两级哈希 + 成员黑名单。 */
+/** 打包后的统一登记：两级哈希 + 成员黑名单 + 路径泄露守卫。 */
 async function finalizeArchive(archive) {
   const members = await archiveMembers(archive);
   assertNoForbiddenMembers(members);
+  await assertNoPathLeaks(archive);
   const record = {
     archive,
     archiveSha256: await sha256File(archive),
@@ -177,6 +179,7 @@ async function verifyPackage(argv) {
   }
   const members = await archiveMembers(archive);
   assertNoForbiddenMembers(members);
+  await assertNoPathLeaks(archive);
   const result = { archive, installIdentity: identity, archiveSha256, members: members.length };
   if (flags['plugin-root-manifest']) {
     const expected = (await readJson(flags['plugin-root-manifest'])).pluginRoot;
@@ -220,6 +223,7 @@ async function deliver(argv) {
   }
   const members = await archiveMembers(archive);
   assertNoForbiddenMembers(members);
+  await assertNoPathLeaks(archive);
 
   await mkdir(out, { recursive: true, mode: 0o700 });
   const fileName = `${record.releaseId}.tar.gz`;

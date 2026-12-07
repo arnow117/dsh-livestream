@@ -82,7 +82,25 @@ export interface WorkbenchView {
   startable: boolean;
   /** 不能开始的原因，每条一句 */
   blockers: string[];
+  /**
+   * 本机彩排的准备结论（FEAT-023）：彩排不需要选平台、保存房间或连采集器，
+   * 只要求安装件可用、原操作没有未决结果、语音真的可用。
+   */
+  rehearsal: { startable: boolean; blockers: string[] };
   voices: WorkbenchVoiceLibraryEntry[];
+}
+
+/**
+ * 开始意图（FEAT-023）：本机彩排与平台主持分开。
+ * - rehearsal：本机彩排。不选平台、不存房间、不连采集器，只接本机模拟观众。
+ * - platform：平台主持。房间与语音两项证据都必须有效。
+ */
+export type WorkbenchStartIntent = 'rehearsal' | 'platform';
+
+export const WORKBENCH_START_INTENTS: readonly WorkbenchStartIntent[] = ['rehearsal', 'platform'];
+
+export function isWorkbenchStartIntent(value: unknown): value is WorkbenchStartIntent {
+  return typeof value === 'string' && (WORKBENCH_START_INTENTS as readonly string[]).includes(value);
 }
 
 /**

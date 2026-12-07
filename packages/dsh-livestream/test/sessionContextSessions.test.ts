@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -129,11 +129,14 @@ describe('managed session creation', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it('rejects managed creation while no config is saved', async () => {
+  it('creates an unbound standalone session while no config is saved', async () => {
     const result = await post('sessions', { workspaceId });
-    expect(result.status).toBe(409);
-    expect(result.body.error).toContain('没有已成功保存的会话设置');
-    expect(nativeCreates).toHaveLength(0);
+    expect(result.status).toBe(200);
+    expect(result.body.sessionContext).toBeNull();
+    expect(nativeCreates).toHaveLength(1);
+    expect(nativeCreates[0]).toMatchObject({ workspaceId, agentPreset: 'dsh-livestream', sessionId: result.body.sessionId });
+    expect(sessionContext.snapshotForSession(result.body.sessionId)).toBeNull();
+    expect(runtime.sessionTools.verify?.(result.body.sessionId).bound).toBe(false);
   });
 
   it('creates a managed session through the native contract with explicit cwd', async () => {
@@ -142,8 +145,8 @@ describe('managed session creation', () => {
     const result = await post('sessions', { workspaceId });
     expect(result.status, JSON.stringify(result.body)).toBe(200);
     expect(compositionChecked).toBe(true);
-    expect(nativeCreates).toHaveLength(1);
-    const request = nativeCreates[0];
+    expect(nativeCreates).toHaveLength(2);
+    const request = nativeCreates[1];
     expect(request.workspaceId).toBeUndefined();
     expect(request.cwd).toBe(await realpath(join(dir, 'workdir')));
     expect(request.agentPreset).toBe('dsh-livestream');
@@ -347,13 +350,14 @@ describe('managed session creation', () => {
 
   it('exposes the preset mapping per platform without touching the game line', () => {
     expect(sessions.presetForPlatform('bilibili')).toBe('dsh-livestream');
-    expect(sessions.presetForPlatform('douyin')).toBe('dsh-livestream-douyin');
+    expect(sessions.presetForPlatform('douyin')).toBe('dsh-livestream');
   });
 
   it('skips automatic resume when a session context record exists and tells the owner', async () => {
     // 保存记录存在（上一用例已保存）；写入未完成的 live.json 模拟重启前的在播会话
     const liveFile = join(dir, 'dsh-livestream', 'live.json');
-    await writeFile(liveFile, JSON.stringify({ sessionId: 'managed-live-session', platform: 'bilibili', roomId: 1234, at: Date.now(), streamId: null, broadcasting: false }));
+    await writeFile(liveFile, JSON.stringify({ sessionId: 'managed-live-session', platform: 'bilibili', roomId: 1234, at: Date.now(), streamId: null, broadcasting: false }), { mode: 0o600 });
+    await chmod(liveFile, 0o600);
     const host = await import('../src/dsh/index');
     host.apply({
       effect(effect: () => unknown, label?: string) {

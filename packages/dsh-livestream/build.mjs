@@ -8,17 +8,30 @@
 import { build } from 'esbuild';
 import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { builtinModules } from 'node:module';
 import {
-  lstat, mkdir, open, realpath, rename, rm, writeFile,
+  lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { removePreviousOutput } from './build-output.mjs';
+import { rewriteSourceMaps } from './build-sourcemap.mjs';
 
 const webOnly = process.argv.includes('--client');
 const outDir = process.env.DSH_LIVESTREAM_BUILD_OUT ?? 'lib';
 
 const outputRoot = path.resolve(outDir);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+// Fixed v2 store host closure.
+// Copy as a unit: instance-coordination resolves its validation worker relative
+// to import.meta.url, and the worker in turn imports the validation module.
+const storeHostFiles = {
+  'instance-coordination.mjs': '1fd3b7944b8cab7f6535512574cc1bbd778aa3e2e87deb15c10d2211bb34fb0e',
+  'coordination-error.mjs': '175a86b8bc8cc1ca5a8c5d0d036fe9791ee7eafe61bbfe29e0d6abb009814767',
+  'deployment-validation.mjs': '667a7cc09adf75dd0677de594bd73bf8646305a390f47f9cecd0bb3505eca06e',
+  'deployment-validation-worker.mjs': '6fe9ceca56085a032b6cd69ad638dfae69f970dd37410109d7bb30bea44f2986',
+};
 
 // These files are the fixed sender entry's local source closure and its build support.
 // Keeping the original layout lets the verified loader check actual packaged bytes.
@@ -124,9 +137,59 @@ async function installPublicChatAssets(metafile, assets) {
   }
 }
 
+/**
+ * 宿主端产物里不得留下没声明的宿主包。
+ *
+ * 正式安装是复制安装：安装件落到版本目录后没有包管理器补依赖，
+ * 产物里写着的宿主包在安装件里解析不到——预设挂着的 agent 入口就起不来，
+ * 宿主把预设标成 broken，原生会话创建随之失败。宿主提供的包必须写进
+ * peerDependencies，由安装器按包管理器的做法把宿主正在用的那份挂回安装件。
+ *
+ * 检查范围（如实）：
+ * - 只看宿主端产物的 .js 里的静态 import 说明符（`import ... from` 与
+ *   动态 `import(...)`）；控制台与舞台页是浏览器产物（React 由宿主外壳
+ *   提供），不在范围内。
+ * - 只查“有没有声明”，不查宿主是否真的提供、声明范围是否被满足：
+ *   那两件事由安装器在目标宿主上判定（见 release/workbench/install.mjs）。
+ * - 逐字拷贝的固定发件入口（lib/chunks/dyhub/sender_entry.mjs，.mjs）
+ *   不在本检查范围内，它依赖的第三方包也不随安装件分发。
+ */
+async function assertHostImportsDeclared(outDir) {
+  const manifest = JSON.parse(await readFile(path.join(process.cwd(), 'package.json'), 'utf8'));
+  const declared = new Set(Object.keys(manifest.peerDependencies ?? {}));
+  const browserEntries = new Set(['client.js', 'stage.js']);
+  const specifiers = new Set();
+  const walk = async (dir) => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { await walk(full); continue; }
+      if (!entry.isFile() || !entry.name.endsWith('.js')) continue;
+      if (browserEntries.has(entry.name)) continue;
+      const source = await readFile(full, 'utf8');
+      for (const match of source.matchAll(/(?:^|[\s;])import\s[^'"]*from\s*['"]([^'"]+)['"]/g)) specifiers.add(match[1]);
+      for (const match of source.matchAll(/(?:^|[\s;(])import\s*['"]([^'"]+)['"]/g)) specifiers.add(match[1]);
+    }
+  };
+  await walk(path.resolve(outDir));
+  const packageOf = (specifier) => specifier.startsWith('@') ? specifier.split('/').slice(0, 2).join('/') : specifier.split('/')[0];
+  const builtins = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`)]);
+  const missing = [...specifiers]
+    .filter((specifier) => !specifier.startsWith('.') && !builtins.has(specifier))
+    .map((specifier) => packageOf(specifier))
+    .filter((name) => !declared.has(name));
+  if (missing.length) {
+    throw new Error(`宿主端产物引用了未声明的宿主包：${[...new Set(missing)].join('、')}；请写进 package.json 的 peerDependencies，由安装器挂回安装件`);
+  }
+}
+
 let publicChatAssets;
-if (!webOnly) {
-  // Validate the complete input before touching an existing output.
+if (!webOnly) {  // Validate the complete input before touching an existing output.
+  const storeHostAssets = new Map();
+  for (const [name, expected] of Object.entries(storeHostFiles)) {
+    const bytes = await readFile(path.resolve('src/store-host', name));
+    if (digest(bytes) !== expected) throw new Error(`store host asset mismatch: ${name}`);
+    storeHostAssets.set(name, bytes);
+  }
   publicChatAssets = new Map();
   for (const name of publicChatFiles) {
     publicChatAssets.set(name, await readPublicChatAsset(path.resolve('src/publicChat', name)));
@@ -134,6 +197,10 @@ if (!webOnly) {
   await verifyPublicChatClosure(publicChatAssets);
   await removePreviousOutput(outputRoot);
   await mkdir(outDir, { recursive: true });
+  await mkdir(path.join(outputRoot, 'store-host'), { recursive: true });
+  for (const [name, bytes] of storeHostAssets) {
+    await writeFile(path.join(outputRoot, 'store-host', name), bytes, { flag: 'wx' });
+  }
   const hostBuild = await build({
     entryPoints: { index: 'src/dsh/index.ts', agent: 'src/dsh/agent.ts' },
     metafile: true,
@@ -150,6 +217,11 @@ if (!webOnly) {
     banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
   });
   await installPublicChatAssets(hostBuild.metafile, publicChatAssets);
+  // esbuild 的 source map 里的 sources 是相对 map 所在目录的路径；隔离构建把产物写到
+  // 源码树之外时，这条路径会跳出构建目录再折回构建机的绝对目录。这里按插件包根
+  // 重算成可分发标识（src/... 与 node_modules/...），产物里不再带构建机路径。
+  await rewriteSourceMaps({ outDir, packageRoot: path.dirname(fileURLToPath(import.meta.url)) });
+  await assertHostImportsDeclared(outDir);
   await build({
     entryPoints: ['src/dsh/workbenchServiceProcess.ts'],
     outfile: `${outDir}/workbench-launcher.js`, bundle: true, platform: 'node',

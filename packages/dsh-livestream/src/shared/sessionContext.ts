@@ -55,6 +55,11 @@ export interface SessionContextSkillView {
   contentHash: string | null;
 }
 
+/** An explicitly empty disabled setting is equivalent to the legacy independent path. */
+export function useStandaloneSession(config: SessionContextConfig | null, storeBound: boolean): boolean {
+  return !storeBound && (!config || (!config.enabled && config.cwd === '' && config.skillSources.length === 0 && config.readRoots.length === 0));
+}
+
 /** 活动会话快照视图（owner 状态用） */
 export interface SessionContextSnapshotView {
   sessionId: string;

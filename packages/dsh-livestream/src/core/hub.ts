@@ -19,6 +19,7 @@ import type {
   LiveStatus,
   LiveUpdate,
 } from './live';
+import { eventOrigin } from './live';
 import { createLiveSource, type LiveSource } from './platforms';
 import { DOUYIN_CACHE_LIMIT, DOUYIN_CACHE_TTL_MS, DouyinLiveSource } from './platforms/douyin/douyinSource';
 import { readSourceIngress, type SourceIngress } from '../publicChat/sourceIngress';
@@ -33,7 +34,7 @@ const AMBIENT_PER_FLUSH = 5;
 
 const AMBIENT_KINDS: ReadonlySet<LiveEventKind> = new Set(['enter', 'like']);
 
-export type LiveEventListener = (event: LiveEvent, isUpdate: boolean) => void;
+export type LiveEventListener = (event: LiveEvent, isUpdate: boolean, source: object | null) => void;
 /** 连接状态订阅（FEAT-DSH-004）：同步回调，携带来源报告的新状态与原状态。 */
 export type LiveStateListener = (state: LiveConnectionState, previous: LiveConnectionState) => void;
 
@@ -108,6 +109,11 @@ export class LiveHub {
     return this.config;
   }
 
+  /** Opaque identity of the currently connected subscription instance. */
+  get subscriptionIdentity(): object | null {
+    return this.isConnected ? this.source : null;
+  }
+
   /** 连接直播间；已连着同一个房间且参数没变时不重连 */
   connect(config: LiveConnection): LiveStatus {
     const same = this.source && this.config
@@ -142,7 +148,7 @@ export class LiveHub {
             try { listener(event, ingress); } catch (error) { console.error('[LiveHub] 公屏来源消费者出错：', error); }
           }
         }
-        this.ingest(event);
+        this.ingestFromSource(event, source);
       },
       stats: (stats) => {
         if (this.source !== source) return;
@@ -237,11 +243,46 @@ export class LiveHub {
    * 事件照常进入直播整理管线，直播自身行为不变。
    */
   ingest(event: LiveEvent, now = Date.now()): void {
+    this.ingestEvent(event, now, null);
+  }
+
+  /** Local example is admitted by LiveShow against its active source identity. */
+  ingestExample(event: LiveEvent, source: object): void {
+    if (eventOrigin(event) !== 'example') return;
+    this.ingestEvent(event, Date.now(), source);
+  }
+
+  private ingestFromSource(event: LiveEvent, source: LiveSource): void {
+    this.ingestEvent(event, Date.now(), source);
+  }
+
+  /** Remove local examples when their show retires, preserving the platform subscription. */
+  clearExamples(): void {
+    for (const event of this.recent) {
+      if (eventOrigin(event) === 'example') this.seen.delete(JSON.stringify(['example', event.platform, event.id]));
+    }
+    this.recent = this.recent.filter((event) => eventOrigin(event) !== 'example');
+    this.pending = this.pending.filter((event) => eventOrigin(event) !== 'example');
+    this.seenOrder = this.seenOrder.filter((key) => this.seen.has(key));
+  }
+
+  /** Discard aggregation made before an explicit adoption, without reconnecting. */
+  resetAudience(): void {
+    this.recent = [];
+    this.seen.clear();
+    this.seenOrder = [];
+    this.gifts.clear();
+    this.timestamps.clear();
+    this.pending = [];
+  }
+
+  private ingestEvent(event: LiveEvent, now: number, source: object | null): void {
     let isUpdate = false;
     let out: LiveEvent = event;
+    const eventKey = JSON.stringify([eventOrigin(event), event.platform, event.id]);
 
     if (event.kind === 'gift') {
-      const previous = this.gifts.get(event.id);
+      const previous = this.gifts.get(eventKey);
       const prev = previous?.event;
       const comboWindow = event.platform === 'douyin' ? DOUYIN_CACHE_TTL_MS : GIFT_COMBO_MS;
       const previousAt = event.platform === 'douyin' ? previous?.observedAt : prev?.ts;
@@ -251,17 +292,17 @@ export class LiveHub {
         prev.ts = event.ts;
         out = prev;
         isUpdate = true;
-        this.gifts.delete(event.id);
-        this.gifts.set(event.id, { event: prev, observedAt: now });
+        this.gifts.delete(eventKey);
+        this.gifts.set(eventKey, { event: prev, observedAt: now });
       } else {
         out = { ...event, id: prev ? `${event.id}:${now}` : event.id };
-        this.gifts.delete(event.id);
-        this.gifts.set(event.id, { event: out as LiveGiftEvent, observedAt: now });
+        this.gifts.delete(eventKey);
+        this.gifts.set(eventKey, { event: out as LiveGiftEvent, observedAt: now });
       }
       this.pruneGifts(now);
     } else {
-      if (this.seen.has(event.id)) return;
-      this.remember(event.id);
+      if (this.seen.has(eventKey)) return;
+      this.remember(eventKey);
     }
 
     this.count(event.kind, now);
@@ -273,7 +314,7 @@ export class LiveHub {
     this.scheduleFlush();
     for (const listener of this.listeners) {
       try {
-        listener(out, isUpdate);
+        listener(out, isUpdate, source);
       } catch (err) {
         console.error('[LiveHub] 事件消费者出错：', err);
       }
@@ -320,8 +361,9 @@ export class LiveHub {
     const seenIds = new Set<string>();
     for (let i = batch.length - 1; i >= 0; i--) {
       const e = batch[i];
-      if (seenIds.has(e.id)) continue; // 同一批里礼物连击只推最新的累计值
-      seenIds.add(e.id);
+      const key = JSON.stringify([eventOrigin(e), e.platform, e.id]);
+      if (seenIds.has(key)) continue; // 同一来源的礼物连击只推最新的累计值
+      seenIds.add(key);
       if (AMBIENT_KINDS.has(e.kind) && ambientLeft-- <= 0) continue;
       events.push({ ...e, user: { ...e.user } });
     }

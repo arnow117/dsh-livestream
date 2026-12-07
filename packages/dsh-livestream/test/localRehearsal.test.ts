@@ -59,7 +59,7 @@ describe('local rehearsal mode', () => {
 
   it('admits only statistics before going on air with queries disabled', async () => {
     // FEAT-022：彩排点播工具稳定登记（可见性按 when 计算），默认关闭时同样不可见
-    expect(tools.toSorted()).toEqual(['get_live_product', 'list_live_products', 'play_video', 'public_search', 'search_videos', 'show_stats', 'stop_video', 'weather_lookup']);
+    expect(tools.toSorted()).toEqual(['example_text_transform', 'get_live_product', 'list_live_products', 'play_video', 'public_search', 'search_videos', 'show_stats', 'stop_video', 'weather_lookup']);
     for (const when of conditions.values()) expect(await when({ agent: { session: { id: 'live' } }, signal: new AbortController().signal })).toBe(false);
   });
 

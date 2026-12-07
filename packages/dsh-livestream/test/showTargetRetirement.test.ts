@@ -19,7 +19,6 @@ describe('show target retirement', () => {
       show.disconnect();
       expect(show.isOnAir).toBe(true);
       expect(show.currentSession).toBe('live-session');
-      expect(show.currentGameSession).toBe('game-session');
       show.ownerSay('new owner');
       await (show as any).direct();
       expect(push).toHaveBeenCalledWith('live-session', expect.stringContaining('new owner'), false, expect.objectContaining({ kind: 'owner' }));
@@ -51,7 +50,6 @@ describe('show target retirement', () => {
       (show as any).finish();
       show.setPlatform('douyin');
       expect(show.currentSession).toBeNull();
-      expect(show.currentGameSession).toBeNull();
       show.goLive('new');
       const priority = [...(show as any).priority];
       finishPush(false);
@@ -104,43 +102,7 @@ describe('show target retirement', () => {
     }
   });
 
-  it('does not let a late game-line push alter the new game session', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'show-retire-'));
-    let oldResult!: (ok: boolean) => void;
-    let newResult!: (ok: boolean) => void;
-    const show = new LiveShow({
-      push: vi.fn((session, text) => {
-        if (text === 'old-mail') return new Promise<boolean>((resolve) => { oldResult = resolve; });
-        if (text === 'new-mail') return new Promise<boolean>((resolve) => { newResult = resolve; });
-        return Promise.resolve(true);
-      }),
-      synthesize: vi.fn(async () => null),
-    }, { dataDir: dir, names: ['角色'] });
-    try {
-      show.goLive('old', 'old-game');
-      (show as any).gameMail.push('old-mail');
-      const oldPush = (show as any).directGameLine(Date.now());
-      show.endLive();
-      (show as any).finish();
-      show.setPlatform('douyin');
-      show.goLive('new', 'new-game');
-      (show as any).gameMail.push('new-mail');
-      const newPush = (show as any).directGameLine(Date.now());
-      oldResult(false);
-      await oldPush;
-      expect((show as any).gameMail).toEqual([]);
-      expect((show as any).gamePushing).toBe(true);
-      expect((show as any).gameTurnRunning).toBe(false);
-      newResult(true);
-      await newPush;
-      expect((show as any).gamePushing).toBe(false);
-      expect((show as any).gameTurnRunning).toBe(true);
-    } finally {
-      show.endLive();
-      show.dispose();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+
 });
 
 it('discards a query-owned TTS result after cancellation, even when synthesis ignores abort', async () => {

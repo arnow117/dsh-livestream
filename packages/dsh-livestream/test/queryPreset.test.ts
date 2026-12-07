@@ -193,7 +193,8 @@ describe('actual livestream preset composition', () => {
       expect(bystanderText).not.toContain('{{');
       const bystanderTools = ctx.tools.schemas(bystander.agent, await ctx.tools.resolve({ agent: bystander.agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })).map((tool) => tool.name).sort();
       // 未开播会话没有按场次门控的直播工具，但 preset 基础工具面完好，且不受人设变化影响
-      expect(bystanderTools).toEqual(expect.arrayContaining(['show_stats', 'view_profile', 'game_side', 'game_state']));
+      expect(bystanderTools).toContain('show_stats');
+      expect(bystanderTools).not.toEqual(expect.arrayContaining(['view_profile', 'game_side', 'game_state']));
       expect(bystanderTools).not.toContain('list_live_products');
 
       // 显式清空（空串）：恢复默认鲸鱼娘
@@ -263,6 +264,25 @@ describe('actual livestream preset composition', () => {
     };
   };
 
+  it.each(['dsh-livestream', 'dsh-livestream-douyin'])('offline session reports no active source for %s', async (preset) => {
+    const { ctx, runtime, mount, cleanup } = await buildStack(preset, false);
+    try {
+      runtime.updateSettings({ livePlatform: 'bilibili' });
+      const { agent } = await ctx.agents.create({ sessionId: SessionId(`offline-${preset}`),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      const signal = new AbortController().signal;
+      const prompt = renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(agent), signal }));
+      expect(prompt).toContain('当前会话没有活动直播或平台接入');
+      expect(prompt).not.toContain('你正在 B 站直播间当主播');
+      expect(prompt).not.toContain('插件读取主人选择的直播间事件');
+      const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal });
+      try {
+        const names = ctx.tools.schemas(agent, set).map((v: { name: string }) => v.name);
+        for (const name of ['send_dm', 'game_side', 'play_video']) expect(names).not.toContain(name);
+      } finally { set.dispose(); }
+    } finally { await cleanup(); }
+  }, 30000);
+
   it('rehearsal preset prompt names only the tools the SDK offers, on and off (AC-01/AC-04/AC-06)', async () => {
     const stack = await buildStack('dsh-livestream', true);
     const { ctx, runtime } = stack;
@@ -314,6 +334,113 @@ describe('actual livestream preset composition', () => {
     } finally {
       await stack.cleanup();
     }
+  }, 30000);
+
+  it.each([
+    ['dsh-livestream-douyin', 'douyin', false],
+    ['dsh-livestream-douyin', 'bilibili', true],
+    ['dsh-livestream', 'douyin', true],
+    ['dsh-livestream', 'bilibili', false],
+  ] as const)('normal host rehearsal source and video guidance: %s / %s / %s', async (preset, platform, enabled) => {
+    const { ctx, runtime, mount, cleanup } = await buildStack(preset, false);
+    try {
+      runtime.updateSettings({ livePlatform: platform, rehearsalVideoEnabled: enabled });
+      runtime.show.setPlatform(platform);
+      const { agent } = await ctx.agents.create({ sessionId: SessionId(`rehearsal-source-${preset}-${platform}`),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      const messages: string[] = [];
+      const capture = (target: any) => { if (target) target.followup = async (message: any) => { messages.push(message.content[0].text); }; };
+      capture(agent);
+      const entry = (ctx.agents as any).get?.(agent.session.id);
+      if (entry && entry !== agent) capture(entry.followup ? entry : entry.agent);
+      runtime.setRehearsalHost(true);
+      runtime.show.goLive(agent.session.id, undefined, undefined, { rehearsal: true });
+      const signal = new AbortController().signal;
+      const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal });
+      try {
+        const prompt = renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(agent), signal }));
+        await runtime.hooks.push(agent.session.id, '模拟观众请求点播');
+        const event = messages.at(-1) ?? '';
+        const names = ctx.tools.schemas(agent, set).map((schema: any) => schema.name);
+        for (const text of [prompt, event]) {
+          expect(text).toContain('本机彩排');
+          expect(text).toContain('模拟观众');
+          expect(text).toContain('没有真实');
+          expect(text).not.toContain('插件读取主人选择的直播间事件');
+          expect(text).not.toContain('你正在 B 站直播间当主播');
+          expect(text).toContain(enabled ? '本场开启了' : '本场未开启');
+          for (const name of ['search_videos', 'play_video', 'stop_video']) expect(text.includes(name)).toBe(enabled);
+        }
+        for (const name of ['search_videos', 'play_video', 'stop_video']) expect(names.includes(name)).toBe(enabled);
+      } finally { set.dispose(); }
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('uses the shared preset with Douyin source and no Bili account tools', async () => {
+    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream', false);
+    try {
+      runtime.updateSettings({ livePlatform: 'douyin' });
+      runtime.show.setPlatform('douyin');
+      const { agent } = await ctx.agents.create({ sessionId: SessionId('unified-douyin'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      runtime.show.goLive(agent.session.id);
+      const signal = new AbortController().signal;
+      const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal });
+      try {
+        const names = ctx.tools.schemas(agent, set).map((tool: { name: string }) => tool.name);
+        for (const name of ['send_dm', 'like', 'game_side', 'game_state']) expect(names).not.toContain(name);
+        const prompt = renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(agent), signal }));
+        expect(prompt).toContain('抖音只读接入 / 本地舞台');
+        expect(prompt).not.toContain('你正在 B 站直播间当主播');
+        expect(prompt).not.toContain('game_side');
+      } finally { set.dispose(); }
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('uses the active Bili source even with the legacy Douyin preset', async () => {
+    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream-douyin', false);
+    try {
+      runtime.updateSettings({ livePlatform: 'bilibili' });
+      runtime.show.setPlatform('bilibili');
+      const { agent } = await ctx.agents.create({ sessionId: SessionId('legacy-preset-bili'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
+      runtime.show.goLive(agent.session.id);
+      const prompt = renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(agent), signal: new AbortController().signal }));
+      expect(prompt).toContain('你正在 B 站直播间当主播');
+      expect(prompt).not.toContain('当前是抖音只读接入 / 本地舞台');
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('normal host rehearsal resolves only current authorized tools across show changes', async () => {
+    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream', false);
+    try {
+      runtime.updateSettings({ livePlatform: 'bilibili', rehearsalVideoEnabled: true });
+      const first = (await ctx.agents.create({ sessionId: SessionId('normal-host-rehearsal'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount })).agent;
+      runtime.setRehearsalHost(true);
+      runtime.show.goLive(first.session.id, undefined, undefined, { rehearsal: true });
+      const signal = new AbortController().signal;
+      const set = await ctx.tools.resolve({ agent: first, modelSelection: { provider: 'fixture', model: 'fixture' }, signal });
+      const names = ctx.tools.schemas(first, set).map((tool: { name: string }) => tool.name);
+      set.dispose();
+      expect(names).toEqual(expect.arrayContaining(['show_stats', 'search_videos', 'play_video', 'stop_video']));
+      for (const name of ['send_dm', 'view_profile', 'like', 'coin', 'favorite', 'follow', 'my_fans', 'post_dynamic',
+        'check_inbox', 'read_dm', 'read_comments', 'post_comment', 'delete_comment', 'mute', 'unmute',
+        'set_live_title', 'game_side', 'game_state', 'look', 'watch_video']) expect(names).not.toContain(name);
+      const prompt = renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(first), signal }));
+      expect(prompt).toContain('本场没有账号操作');
+      expect(prompt).toContain('search_videos');
+      const formal = (await ctx.agents.create({ sessionId: SessionId('normal-host-formal'),
+        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount })).agent;
+      runtime.setRehearsalHost(false);
+      runtime.show.goLive(formal.session.id);
+      const formalSet = await ctx.tools.resolve({ agent: formal, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
+      try { expect(ctx.tools.schemas(formal, formalSet).map((v: {name: string}) => v.name)).toEqual(expect.arrayContaining(['send_dm', 'like', 'watch_video'])); }
+      finally { formalSet.dispose(); }
+      const stale = await ctx.tools.resolve({ agent: first, modelSelection: { provider: 'fixture', model: 'fixture' }, signal });
+      try { expect(ctx.tools.schemas(first, stale).map((v: {name: string}) => v.name)).not.toContain('send_dm'); }
+      finally { stale.dispose(); }
+    } finally { await cleanup(); }
   }, 30000);
 
   it('event prompt follows the trusted registration identity across a real unload, namesake and reapply journey (AC-06)', async () => {
@@ -420,7 +547,7 @@ describe('actual livestream preset composition', () => {
       expect(before).toContain('send_dm');
       const promptText = async () => renderPrompt(await ctx.systemPrompt.assemble(assembleContextFor(agent)));
       expect(await promptText()).toContain('开播账号你也可以自己用');
-      const names = ['view_profile', 'send_dm', 'search_videos', 'watch_video', 'play_video', 'look', 'like', 'coin', 'favorite', 'read_comments', 'post_comment', 'delete_comment', 'follow', 'my_fans', 'post_dynamic', 'check_inbox', 'read_dm', 'mute', 'unmute', 'set_live_title', 'game_state', 'game_side'];
+      const names = ['view_profile', 'send_dm', 'search_videos', 'watch_video', 'play_video', 'look', 'like', 'coin', 'favorite', 'read_comments', 'post_comment', 'delete_comment', 'follow', 'my_fans', 'post_dynamic', 'check_inbox', 'read_dm', 'mute', 'unmute', 'set_live_title'];
       for (const name of names) {
         const release = agent.ctx.tools.restrict({ deny: [name] });
         try {
@@ -458,7 +585,7 @@ describe('actual livestream preset composition', () => {
     ['dsh-livestream', 'bilibili'],
     ['dsh-livestream-douyin', 'douyin'],
   ])('restores a persisted managed session with real SDK restriction and video for %s', async (preset, platform) => {
-    const stack = await buildStack(preset, true);
+    const stack = await buildStack(preset, false);
     const { ctx, runtime } = stack;
     const sessions = await import('../src/dsh/sessionContext');
     const agentModule = await import('../src/dsh/agent');
@@ -475,13 +602,17 @@ describe('actual livestream preset composition', () => {
       const handle = await ctx.agents.create({ sessionId: SessionId(id), agentOptions: { provider: 'fixture', model: 'fixture' }, setup: stack.mount });
       expect(agentModule.verifySessionBinding(id).bound).toBe(true);
       expect(sessions.snapshotForSession(id)?.presetId).toBe(preset);
-      runtime.show.goLive(id);
+      runtime.setRehearsalHost(true);
+      runtime.show.goLive(id, undefined, undefined, { rehearsal: true });
       const agent = handle.agent;
       const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
       const tools = ctx.tools.schemas(agent, set).map((v: {name:string}) => v.name);
       const prompt = renderPrompt(await ctx.systemPrompt.assemble({ ...assembleContextFor(agent), signal: new AbortController().signal }));
       for (const name of ['search_videos', 'play_video', 'stop_video']) expect(tools).toContain(name);
       expect(prompt).toContain('本场开启了匿名 B 站视频点播');
+      expect(prompt).toContain('只有本机模拟观众，没有真实平台房间');
+      expect(prompt).not.toContain('插件读取主人选择的直播间事件');
+      expect(prompt).not.toContain('你正在 B 站直播间当主播');
       expect(tools).not.toContain('send_dm');
       set.dispose();
       const messages: string[] = [];
@@ -492,6 +623,49 @@ describe('actual livestream preset composition', () => {
       try { expect(await stats()).not.toContain('show_stats'); } finally { lift(); }
       expect(await stats()).toContain('show_stats');
     } finally { await stack.cleanup(); }
+  }, 30000);
+
+  it('creates default-workspace store sessions through the native SDK and leaves a legacy session unbound', async () => {
+    const stack = await buildStack('dsh-livestream', false);
+    const { ctx, runtime } = stack;
+    const sessions = await import('../src/dsh/sessionContext');
+    const agentModule = await import('../src/dsh/agent');
+    const { createManagedSession } = await import('../src/dsh/sessionContextSessions');
+    const binding = { status: 'bound' as const, endpointId: 'live-a', channel: 'live' as const, storeId: 'store-a', bindingId: 'binding-a', bindingRevision: 1, skillBundleVersion: '1.0.0' as const };
+    const checkBinding = vi.spyOn(runtime.storeChannel, 'binding').mockResolvedValue(binding);
+    const checkSkills = vi.spyOn(runtime.storeChannel, 'skills').mockResolvedValue([]);
+    const workspace = realpathSync(process.env.DSH_HOME!);
+    const agents = new Map<string, any>();
+    try {
+      const adapter = { get(name: string) {
+        if (name === 'workspaceRegistry') return { get: (id: string) => id === 'workspace' ? { path: workspace } : undefined };
+        if (name === 'loader') return { entries: () => [][Symbol.iterator]() };
+        if (name === 'agents') return { get: (id: string) => agents.get(id) };
+        if (name === 'workingDirectory') return { get: (session: any) => session.header.cwd };
+        if (name === 'sessionController') return { create: async (request: any) => {
+          const handle = await ctx.agents.create({ sessionId: SessionId(request.sessionId), meta: { cwd: workspace, agentPreset: request.agentPreset }, agentOptions: { provider: 'fixture', model: 'fixture' }, setup: stack.mount });
+          agents.set(request.sessionId, handle.agent);
+          return { sessionId: request.sessionId, agentPreset: request.agentPreset };
+        } };
+        return undefined;
+      } };
+      const results = await Promise.all([1, 2].map(() => createManagedSession(adapter, { workspaceId: 'workspace', platform: 'bilibili', storeBinding: binding })));
+      expect(results.every((result) => result.ok), JSON.stringify(results)).toBe(true);
+      const ids = results.map((result) => { if (!result.ok) throw new Error(result.error); return result.sessionId; });
+      expect(new Set(ids).size).toBe(2);
+      for (const id of ids) {
+        expect(agentModule.verifySessionBinding(id).bound).toBe(true);
+        expect(sessions.readSnapshot(id)).toMatchObject({ ok: true, snapshot: { storeBinding: binding, effectiveCwd: workspace } });
+      }
+      const { agent: legacy } = await ctx.agents.create({ sessionId: SessionId('legacy-store-contrast'), agentOptions: { provider: 'fixture', model: 'fixture' }, setup: stack.mount });
+      expect(sessions.snapshotForSession(legacy.session.id)).toBeNull();
+      expect(agentModule.verifySessionBinding(legacy.session.id).bound).toBe(false);
+      sessions.discardActiveSession(ids[0]);
+      expect(await sessions.restoreManagedSnapshot(ids[0])).toMatchObject({ kind: 'snapshot', snapshot: { storeBinding: binding } });
+      sessions.discardActiveSession(ids[0]);
+      checkBinding.mockResolvedValue({ ...binding, bindingRevision: 2 });
+      expect(await sessions.restoreManagedSnapshot(ids[0])).toMatchObject({ kind: 'invalid' });
+    } finally { checkBinding.mockRestore(); checkSkills.mockRestore(); await stack.cleanup(); }
   }, 30000);
 
   it.each([['dsh-livestream', 'bilibili'], ['dsh-livestream-douyin', 'douyin']])(
@@ -587,34 +761,6 @@ describe('actual livestream preset composition', () => {
       const unregister = agent.ctx.tools.register(impostor);
       try { await check(false, true); } finally { unregister(); }
       await check(true);
-    } finally { await cleanup(); }
-  }, 30000);
-
-  it('game status guidance follows the live agent SDK restriction', async () => {
-    const { ctx, runtime, mount, cleanup } = await buildStack('dsh-livestream', false);
-    try {
-      runtime.updateSettings({ livePlatform: 'bilibili' });
-      runtime.show.setPlatform('bilibili');
-      const { agent } = await ctx.agents.create({ sessionId: SessionId('game-status-scope'),
-        agentOptions: { provider: 'fixture', model: 'fixture' }, setup: mount });
-      const messages: string[] = [];
-      agent.followup = async (message: any) => { messages.push(message.content[0].text); };
-      runtime.show.goLive(agent.session.id, 'independent-game');
-      runtime.show.setGameNow('正在采矿', true);
-      const deliver = async () => {
-        await (runtime.show as any).deliver({ kind: 'owner', id: 'owner', priority: 1, heat: 'quiet', createdAt: Date.now(), text: 'game_state 的原话' }, Date.now());
-        return messages.at(-1) ?? '';
-      };
-      expect(await deliver()).toContain('要细节用 game_state 查');
-      const lift = agent.ctx.tools.restrict({ deny: ['game_state'] });
-      try {
-        const set = await ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal });
-        try { expect(ctx.tools.schemas(agent, set).map((v: any) => v.name)).not.toContain('game_state'); } finally { set.dispose(); }
-        const text = await deliver();
-        expect(text).not.toContain('要细节用 game_state 查');
-        expect(text).toContain('game_state 的原话');
-      } finally { lift(); }
-      expect(await deliver()).toContain('要细节用 game_state 查');
     } finally { await cleanup(); }
   }, 30000);
 

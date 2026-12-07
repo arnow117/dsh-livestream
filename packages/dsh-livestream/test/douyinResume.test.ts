@@ -14,7 +14,7 @@ describe('saved Douyin configuration on plugin start', () => {
     const data = join(dir, 'dsh-livestream');
     await mkdir(data, { recursive: true });
     await writeFile(join(data, 'settings.json'), JSON.stringify({ livePlatform: 'douyin', douyinRoomId: '12345678901234567', stageToken: 'fixture' }));
-    await writeFile(join(data, 'live.json'), JSON.stringify({ sessionId: 'old', roomId: 42, streamId: null, logFile: null, at: Date.now(), broadcasting: true }));
+    await writeFile(join(data, 'live.json'), JSON.stringify({ sessionId: 'old', roomId: 42, streamId: null, logFile: null, at: Date.now(), broadcasting: true }), { mode: 0o600 });
     process.env.DSH_HOME = dir;
     delete process.env.DSH_LIVESTREAM_LOCAL_REHEARSAL;
     vi.stubGlobal('fetch', network);

@@ -16,6 +16,7 @@ const fixture = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/stage/store', () => ({
+  confirmManagedDom: () => {},
   assetUrl: () => '/fixture-style', connect: () => {}, preview: true, unlockAudio: () => {},
   // T002 本机舞台控制接线：预览页不参与，命令与失效注册为空实现
   token: '', currentWatcherId: () => '',

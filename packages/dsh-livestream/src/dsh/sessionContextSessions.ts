@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import {
   captureSaved,
   checkHostComposition,
+  currentRecord,
   discardActiveSession,
   prepareSnapshot,
   registerActiveSession,
@@ -17,8 +18,9 @@ import {
   writeSnapshot,
   type SessionContextSnapshot,
 } from './sessionContext';
-import { verifyDirectory } from './sessionContextPaths';
-import { PRESET_ID } from './runtime';
+import { bindDirectory, verifyDirectory } from './sessionContextPaths';
+import { PRESET_ID, storeChannel } from './runtime';
+import type { StoreBinding } from './storeChannel';
 
 export interface AdapterContext {
   get?(name: string): any;
@@ -27,15 +29,47 @@ export interface AdapterContext {
 export interface CreateSessionInput {
   workspaceId?: unknown;
   platform: 'bilibili' | 'douyin';
+  /**
+   * 开始意图决定场次权限；平台归属仍按保存值记录。
+   */
+  intent?: 'platform' | 'rehearsal';
+  storeBinding?: StoreBinding;
+  canCreate?: () => boolean;
 }
 
 export type CreateSessionOutcome =
   | { ok: true; sessionId: string; sessionContext: ReturnType<typeof snapshotView> }
   | { ok: false; status: number; error: string };
 
-/** douyin 走只读预设，其余平台用 B 站直播预设；游戏线不使用本路由 */
-export function presetForPlatform(platform: 'bilibili' | 'douyin'): string {
-  return platform === 'douyin' ? 'dsh-livestream-douyin' : PRESET_ID;
+/** 本地舞台（只读）预设：抖音只读接入与本机彩排都用它。 */
+export const LOCAL_STAGE_PRESET_ID = 'dsh-livestream-douyin';
+
+/** 新场共用主播预设；旧抖音预设仅用于解析历史会话。 */
+export function presetForPlatform(platform: 'bilibili' | 'douyin', intent: 'platform' | 'rehearsal' = 'platform'): string {
+  return PRESET_ID;
+}
+
+/**
+ * 原生会话创建失败的脱敏说明。
+ *
+ * 只讲宿主侧的事实与主人能做的动作：不回显宿主内部错误文本、不带路径、
+ * 不带凭据。识别不了的失败一律说"原因未确认"，不猜。
+ */
+export function nativeCreateFailure(error: unknown): { code: string; error: string } {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error ?? '');
+  if (/ERR_MODULE_NOT_FOUND|Cannot find package|Cannot find module/i.test(text)) {
+    return { code: 'host_dependency_missing', error: '安装件缺少宿主依赖，直播预设没有装载：请重新安装或重新加载工作台后重试' };
+  }
+  if (/agent-preset|preset/i.test(text)) {
+    return { code: 'preset_unavailable', error: '宿主的直播预设没有装载或不可用：请重新加载工作台后重试' };
+  }
+  if (/model|provider|api[ -]?key|credential/i.test(text)) {
+    return { code: 'model_unavailable', error: '宿主没有可用的模型：请先在设置里配置模型后重试' };
+  }
+  if (/workspace/i.test(text)) {
+    return { code: 'workspace_unavailable', error: '默认工作区在宿主中不可用：请先在 DSH 打开一个工作区后重试' };
+  }
+  return { code: 'host_create_failed', error: '宿主会话创建失败，原因未确认：请在宿主里核对原会话后再重试' };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -59,10 +93,23 @@ export async function createManagedSession(ctx: AdapterContext, input: CreateSes
   if (typeof input.workspaceId !== 'undefined' && (typeof input.workspaceId !== 'string' || !input.workspaceId || input.workspaceId.length > 128)) {
     return { ok: false, status: 400, error: '工作区标识无效' };
   }
-  const preset = presetForPlatform(input.platform);
+  const preset = presetForPlatform(input.platform, input.intent === 'rehearsal' ? 'rehearsal' : 'platform');
   // 线性化点：同步取得最近成功发布的完整保存记录
-  const record = captureSaved();
+  if (currentRecord()?.kind === 'invalid') return { ok: false, status: 409, error: '会话设置已损坏，无法创建会话' };
+  const record = captureSaved() ?? (input.storeBinding ? {
+    schemaVersion: 1, revision: 0,
+    config: { enabled: true, cwd: '', skillSources: [], readRoots: [] },
+    bindings: { cwd: null, skills: [], roots: [] },
+  } : null);
   if (!record) return { ok: false, status: 409, error: '没有已成功保存的会话设置；请先保存或使用原有创建方式' };
+  if (input.storeBinding) {
+    // Until the bound-session tool and output consumption boundaries are
+    // implemented, do not admit owner-configured local materials into it.
+    if (record.config.enabled && (record.config.skillSources.some((entry) => entry.enabled) || record.config.readRoots.some((entry) => entry.enabled))) {
+      return { ok: false, status: 409, error: '店铺会话尚不能使用本地 Skill 或资料根，请先清空启用项' };
+    }
+    try { await storeChannel.skills(); } catch { return { ok: false, status: 503, error: '店铺岗位资料校验失败，无法创建会话' }; }
+  }
   // 空 cwd 分支（沿用原 workspace）：创建前先按宿主 workspace 信息核对存在性，
   // 缺失时返回可修正错误，不依赖 native 内部报错（与 sessionController.create 同一 workspaceRegistry 判定）
   if (!(record.config.enabled && record.config.cwd !== '')) {
@@ -74,31 +121,47 @@ export async function createManagedSession(ctx: AdapterContext, input: CreateSes
       }
     }
   }
-  const composition = checkHostComposition(ctx.get?.('loader'));
+  const composition = checkHostComposition(ctx.get?.('loader'), !!input.storeBinding);
   const sessionId = generateSessionId();
   const prepared = await prepareSnapshot(record, sessionId, input.platform, preset);
   if (!prepared.ok) return { ok: false, status: prepared.status, error: prepared.error };
   const snapshot: SessionContextSnapshot = prepared.snapshot;
+  const useWorkspace = !snapshot.effectiveCwd;
+  if (input.storeBinding) {
+    snapshot.storeBinding = { ...input.storeBinding };
+    if (useWorkspace) {
+      const workspacePath = typeof input.workspaceId === 'string' ? ctx.get?.('workspaceRegistry')?.get?.(input.workspaceId)?.path : undefined;
+      if (typeof workspacePath !== 'string') return { ok: false, status: 409, error: '无法核对默认工作区目录，已拒绝本次会话' };
+      const directory = await bindDirectory(workspacePath);
+      if (typeof directory === 'string' || directory.path !== workspacePath) return { ok: false, status: 409, error: '默认工作区目录不可用，已拒绝本次会话' };
+      snapshot.effectiveCwd = directory.path;
+      snapshot.cwdBinding = directory;
+    }
+  }
   if (record.config.enabled && !composition.ok) {
     return { ok: false, status: 503, error: `宿主组合不支持受限会话：${composition.reason}` };
+  }
+  if (input.canCreate?.() === false) {
+    return { ok: false, status: 409, error: '会话创建条件已变化，请重新开始' };
   }
   const persisted = writeSnapshot(snapshot);
   if (!persisted.ok) {
     // 快照落盘失败：没有可用的无快照授权，直接拒绝创建
     return { ok: false, status: 503, error: `会话快照无法保存：${persisted.error}` };
   }
-  const nativeRequest = snapshot.effectiveCwd
+  const nativeRequest = !useWorkspace
     ? { sessionId, cwd: snapshot.effectiveCwd, agentPreset: preset }
     : { sessionId, workspaceId: input.workspaceId, agentPreset: preset };
   let native: unknown;
   try {
     native = await controller.create(nativeRequest);
-  } catch {
+  } catch (error) {
     // agent/created 内的恢复/绑定失败或其他创建失败已让原生回滚会话；
     // 丢弃恢复阶段登记的活动快照（不留幽灵活动会话），预备快照文件留在磁盘可诊断
     discardActiveSession(sessionId);
     // 保存校验与调用之间目录消失等情况下：该次创建失败并禁止 onair，不把 native 的创建结果当成有效已选目录
-    return { ok: false, status: 503, error: '宿主会话创建失败，未修改既有会话' };
+    const failure = nativeCreateFailure(error);
+    return { ok: false, status: 503, error: `${failure.error}；未修改既有会话` };
   }
   if (!isRecord(native) || native.sessionId !== sessionId) {
     // native API 返回另一个 id：拒绝复用，不事后改旧 header
@@ -110,13 +173,18 @@ export async function createManagedSession(ctx: AdapterContext, input: CreateSes
     return { ok: false, status: 409, error: '宿主返回的预设与请求不一致，已拒绝本次会话' };
   }
   // 成功后核对返回 id/preset、Agent 的 header.cwd 与 effective workingDirectory
-  if (snapshot.effectiveCwd) {
-    const verification = await verifyNativeSession(ctx, sessionId, snapshot.effectiveCwd);
+  const expectedCwd = snapshot.effectiveCwd;
+  if (input.storeBinding && !expectedCwd) {
+    discardActiveSession(sessionId);
+    return { ok: false, status: 409, error: '无法核对默认工作区目录，已拒绝本次会话' };
+  }
+  if (expectedCwd) {
+    const verification = await verifyNativeSession(ctx, sessionId, expectedCwd);
     if (!verification.ok) {
       discardActiveSession(sessionId);
       return { ok: false, status: verification.status, error: verification.error };
     }
-    const bindingFailure = await verifyDirectory(snapshot.cwdBinding!);
+    const bindingFailure = snapshot.cwdBinding ? await verifyDirectory(snapshot.cwdBinding) : null;
     if (bindingFailure) {
       discardActiveSession(sessionId);
       return { ok: false, status: 409, error: '工作目录在创建过程中失效，已拒绝本次会话' };

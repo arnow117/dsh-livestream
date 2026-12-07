@@ -71,7 +71,6 @@ describe('Douyin owner settings', () => {
     expect((await post('settings', { broadcast: true })).status).toBe(400);
     expect((await post('settings', { blocked: [] })).status).toBe(400);
     expect((await post('onair', { sessionId: 'fake-brain', gameSessionId: 'blocked-game' })).status).toBe(200);
-    expect(runtime.show.currentGameSession).toBeNull();
     try {
       const response = await post('settings', { douyinRoomId: '999' });
       expect(response.status).toBe(409);

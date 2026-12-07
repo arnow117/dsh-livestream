@@ -6,13 +6,17 @@
  * 写法：只写事实和这一次要做的事。观众的名字和弹幕都包在标签里、清洗过，当作聊天内容看待。
  */
 
-import type { LiveUser } from './live';
+import { eventOrigin, type LiveUser } from './live';
 import type { Topic } from './attention/topics';
 import type { LastRecap } from './memory/memory';
 import { cleanName, cleanOwnerText, cleanText } from './safety';
 
 export interface TopicContext {
   platform?: 'bilibili' | 'douyin';
+  /**
+   * 本机舞台中的模拟与显式接入的真实观众按事件来源分别标记。
+   */
+  rehearsal?: boolean;
   /** 当前接收会话已核实可搜索和播放视频 */
   canSuggestVideo?: boolean;
   canUseTool?: (name: string) => boolean;
@@ -75,13 +79,18 @@ function body(topic: Topic, ctx: TopicContext): Body {
   switch (topic.kind) {
     case 'chat': {
       const lines = topic.picks.flatMap((p) => [
-        `- ${who(p.event.user)}${p.tags.length ? ` [${p.tags.join('/')}]` : ''}：${cleanText(p.text)}`,
-        ...cardLines([p.event.user], ctx),
+        `- ${eventOrigin(p.event) === 'example' ? '（示例观众）' : ctx.rehearsal ? eventOrigin(p.event) === 'simulated' ? '（模拟观众）' : '（真实只读观众）' : ''}${who(p.event.user)}${p.tags.length ? ` [${p.tags.join('/')}]` : ''}：${cleanText(p.text)}`,
+        ...(eventOrigin(p.event) === 'platform' ? cardLines([p.event.user], ctx) : []),
       ]);
       const many = topic.picks.length > 1;
+      // 同一话题可同时包含模拟和真实只读事件，逐条标明来源。
+      const allSimulated = topic.picks.every((pick) => eventOrigin(pick.event) === 'simulated');
+      const allExample = topic.picks.every((pick) => eventOrigin(pick.event) === 'example');
+      const tag = allExample ? '示例观众弹幕' : ctx.rehearsal && allSimulated ? '模拟观众弹幕' : '观众弹幕';
       return {
-        what: ['<观众弹幕>', ...lines, '</观众弹幕>'],
-        how: (many ? '挑最有意思或最需要回答的一两条回应，点名不超过两位，其余的可以不接。' : '回应这条弹幕，可以点名。')
+        what: [`<${tag}>`, ...lines, `</${tag}>`],
+        how: (ctx.rehearsal ? '这是本机舞台：按每条来源标记区分示例、模拟观众与真实只读观众，回应只在本地播放，不向平台发言。' : '')
+          + (many ? '挑最有意思或最需要回答的一两条回应，点名不超过两位，其余的可以不接。' : '回应这条弹幕，可以点名。')
           + (lines.some((l) => l.startsWith('  （')) ? '你记得的事在自然的时候提一句就好。' : ''),
         maxChars: many ? 80 : 60,
       };
@@ -122,7 +131,7 @@ function body(topic: Topic, ctx: TopicContext): Body {
     }
     case 'trend':
       return {
-        what: [`有 ${topic.users} 位观众在刷同样的弹幕：${topic.samples.map((s) => `「${cleanText(s)}」`).join(' ')}`],
+        what: [`有 ${topic.users} 位${topic.origins?.includes('example') ? '观众（包含示例观众）' : '观众'}在刷同样的弹幕：${topic.samples.map((s) => `「${cleanText(s)}」`).join(' ')}`],
         how: '对这股刷屏的气氛做个反应：接梗、吐槽或者顺着玩，不用点名。',
         maxChars: 40,
       };
@@ -241,7 +250,7 @@ export function topicText(topic: Topic, ctx: TopicContext): string {
   const maxChars = ctx.inGame && !['opening', 'ending', 'game'].includes(topic.kind) ? Math.min(b.maxChars, IN_GAME_MAX_CHARS) : b.maxChars;
   const playing = ctx.inGame && maxChars < b.maxChars ? '你正在玩游戏，' : '';
   const game = ctx.gameNow
-    ? ['', `你在游戏里：${ctx.gameNow}`, ...(ctx.orders ? [ctx.orders] : []), `直播间这边看不到游戏画面：没写的就是不知道${ctx.canUseTool?.('game_state') ? '（要细节用 game_state 查）' : ''}；刚交代、上面还没出现的事，就是还没做成。`]
+    ? ['', `已取得的游戏状态：${ctx.gameNow}`, ...(ctx.orders ? [ctx.orders] : []), '没有取得的游戏内容就是不知道。']
     : ctx.gameOff ? ['', '游戏现在没开。'] : [];
   return [...(head ? [head, ''] : []), ...b.what, ...game, '', `${playing}${b.how}不超过 ${maxChars} 字。`].join('\n');
 }

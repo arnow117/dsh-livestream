@@ -1,4 +1,6 @@
 import { createWeatherSource } from '../body/weather';
+import { StoreChannel, storeConfigFromEnv } from './storeChannel';
+import { StoreSessionControl, storeLocksFromEnv } from './storeSessionControl';
 /**
  * 插件的共享状态：宿主根插件（index.ts）和 agent 子插件（agent.ts）用同一份（同一个进程，同一个模块实例）。
  *
@@ -43,6 +45,7 @@ import { assetTypeByName, isVideoType, stageDesignDefaults, type AssetSlot, type
 import { DouyinRoomControl } from './douyinRoomControl';
 import { LocalStageController } from './localStage';
 import { OperationsStore } from './operations';
+import { FrozenPersonaStore, LegacyPersonaEvidenceStore } from './frozenPersona';
 import { StageDesignStore } from './stageDesign';
 import { Workbench } from './workbench';
 import { defaultTtsSettings, mergeTtsSettings, type TtsSettings } from '../shared/ttsSettings';
@@ -52,6 +55,7 @@ export interface Settings {
   livePlatform: LivePlatform;
   douyinRoomId: string;
   roomId: number | null;
+  platformTargetRevision: string;
   character: string;
   template: string;
   /** 空串用角色包的默认音色 */
@@ -100,6 +104,9 @@ export interface Settings {
   registrationRevision?: number;
   /** FEAT-022：本机彩排的匿名 B 站视频点播（默认关；只在未开播或未收尾时改）。 */
   rehearsalVideoEnabled: boolean;
+  exampleSourceEnabled: boolean;
+  /** FEAT-023：公开示例工具（文本变换）（默认关；由主人在正常设置里显式开启）。 */
+  exampleToolEnabled: boolean;
 }
 
 export interface BlockedViewer {
@@ -161,7 +168,42 @@ export const SECRETS = {
 export const PRESET_ID = 'dsh-livestream';
 export const localRehearsal = process.env.DSH_LIVESTREAM_LOCAL_REHEARSAL === '1';
 
+/**
+ * FEAT-023：本机彩排宿主模式。
+ *
+ * 彩排场次期间，宿主把平台账号工具整组摘下，换上不碰账号的匿名点播组
+ * （两组同名，同一层不能并存）。切换在开播前完成，所以这一场从第一轮起
+ * 就只有彩排该有的能力。
+ */
+let rehearsalHost = false;
+const rehearsalHostListeners = new Set<() => void>();
+
+export function rehearsalHostActive(): boolean {
+  return rehearsalHost;
+}
+
+/** 切换彩排宿主模式；同一状态不重复通知。 */
+export function setRehearsalHost(on: boolean): void {
+  if (rehearsalHost === on) return;
+  rehearsalHost = on;
+  for (const listener of [...rehearsalHostListeners]) {
+    try { listener(); } catch (error) { console.error('[dsh-livestream] 彩排宿主切换出错：', error); }
+  }
+}
+
+export function onRehearsalHostChange(listener: () => void): () => void {
+  rehearsalHostListeners.add(listener);
+  return () => { rehearsalHostListeners.delete(listener); };
+}
+
 export const dataDir = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-livestream');
+
+/** Host-only configuration; neither token nor bundle path is exposed through the owner DTO. */
+const storeConfig = storeConfigFromEnv(process.env);
+export const storeChannel = new StoreChannel(storeConfig);
+export const storeSessionControl = new StoreSessionControl(storeConfig, storeLocksFromEnv(process.env),
+  process.platform === 'darwin' && process.env.DSH_STORE_TEST_ONLY_UNVERIFIED_COORDINATION === '1', dataDir,
+  process.env.DSH_STORE_LOCKS !== undefined);
 
 export const weatherSource = createWeatherSource({
   cacheFile: join(dataDir, 'weather-cache-v1.json'),
@@ -199,6 +241,7 @@ function loadSettings(): Settings {
     livePlatform: 'bilibili',
     douyinRoomId: '',
     roomId: null,
+    platformTargetRevision: '',
     character: 'dafeiyu',
     template: 'default',
     voice: '',
@@ -224,11 +267,18 @@ function loadSettings(): Settings {
     pace: {},
     blocked: [],
     rehearsalVideoEnabled: false,
+    exampleSourceEnabled: false,
+    exampleToolEnabled: false,
     ...saved,
   };
   if (settings.livePlatform !== 'bilibili' && settings.livePlatform !== 'douyin') settings.livePlatform = 'bilibili';
+  if (typeof settings.platformTargetRevision !== 'string' || !/^[a-f0-9]{24}$/.test(settings.platformTargetRevision)) {
+    settings.platformTargetRevision = '';
+  }
   // FEAT-022：缺字段或坏的旧值一律按 false（严格布尔），不做宽松解释
   settings.rehearsalVideoEnabled = settings.rehearsalVideoEnabled === true;
+  settings.exampleSourceEnabled = settings.exampleSourceEnabled === true;
+  settings.exampleToolEnabled = settings.exampleToolEnabled === true;
   settings.publicChat = parsePublicChatSettings(saved.publicChat);
   try {
     settings.douyinRoomId = settings.douyinRoomId ? parseDouyinRoomId(settings.douyinRoomId) : '';
@@ -264,7 +314,7 @@ export const settings: Settings = loadSettings();
 export const operations = new OperationsStore(dataDir);
 /** 舞台设计（REQ-023）：独立于 settings 的版本化快照 + 私有素材目录；损坏时按默认设计显示并拒绝写入 */
 export const stageDesignStore = new StageDesignStore(dataDir);
-type ActiveOperations = { sessionId: string; script: OperationsView['script']; productId: string | null };
+type ActiveOperations = { sessionId: string; script: OperationsView['script']; productId: string | null; productIds?: string[] };
 export let activeOperations: ActiveOperations | null = null;
 export function setActiveOperations(value: typeof activeOperations): void { activeOperations = value; }
 const platformListeners = new Set<() => void>();
@@ -290,11 +340,17 @@ export function updateSettings(patch: Partial<Settings>): Settings {
     ? mergeQuerySettings(settings.readOnlyQueries, patch.readOnlyQueries)
     : settings.readOnlyQueries;
   const next = { ...settings, ...patch, tts, readOnlyQueries, voice: tts.doubaoVoice };
-  saveSettings(next);
   const platformChanged = next.livePlatform !== settings.livePlatform;
+  const platformRoomChanged = next.livePlatform === 'douyin' ? next.douyinRoomId !== settings.douyinRoomId : next.roomId !== settings.roomId;
+  const targetChanged = platformChanged || platformRoomChanged;
+  // The revision is committed with its room and survives restarts and switches back to that room.
+  next.platformTargetRevision = targetChanged ? randomBytes(12).toString('hex') : settings.platformTargetRevision;
+  saveSettings(next);
   const queryChanged = (settings.readOnlyQueries.weather && !next.readOnlyQueries.weather)
     || (settings.readOnlyQueries.publicSearch && !next.readOnlyQueries.publicSearch);
   Object.assign(settings, next);
+  // A saved target change retires the old platform preparation, even if the owner later switches back.
+  if (targetChanged && workbench.preparedIntent === 'platform') workbench.invalidatePreparation();
   if (queryChanged) for (const listener of querySettingsListeners) listener();
   if (platformChanged) {
     for (const listener of platformListeners) {
@@ -340,7 +396,9 @@ export const hooks: {
 export const sessionTools: {
   onCreated: ((payload: { agent: any; source?: unknown }) => Promise<void>) | null;
   verify: ((sessionId: string) => { bound: boolean; note?: string }) | null;
-} = { onCreated: null, verify: null };
+  storeRoles: ((sessionId: string) => { greeting: boolean; sales: boolean } | undefined) | null;
+  persona: ((sessionId: string, saved: string | undefined) => string) | null;
+} = { onCreated: null, verify: null, storeRoles: null, persona: null };
 
 export const publicChatBridge: {
   onLiveStarted: (() => void) | null;
@@ -780,6 +838,13 @@ export const dm = new DmManager(new BiliAccount(cookie), join(dataDir, 'dm.json'
 // ── 断点续播：在播的这一场存在磁盘上，插件（DSH）重启后接着播 ──
 
 const LIVE_FILE = join(dataDir, 'live.json');
+export const frozenPersonas = new FrozenPersonaStore(dataDir);
+export const legacyPersonaEvidence = new LegacyPersonaEvidenceStore(dataDir);
+export function archiveLegacyPersonaEvidence(): void { legacyPersonaEvidence.archiveFile(LIVE_FILE); }
+/** Read without consuming: legacy Douyin must never auto-resume its room. */
+export function legacyLiveSnapshot(): unknown {
+  try { return JSON.parse(readFileSync(LIVE_FILE, 'utf8')); } catch { return null; }
+}
 
 type SavedLive = LiveSnapshot & {
   broadcasting: boolean;
@@ -840,14 +905,45 @@ export const social = new SocialManager(new BiliSocial(cookie));
 
 /** 直播时每隔一会儿看一眼收件箱：开播以后新来的私信、回复、@，没别的事时告诉她 */
 const INBOX_EVERY_MS = 90_000;
-setInterval(() => {
-  if (!show.isOnAir || localRehearsal || settings.livePlatform !== 'bilibili') return;
+
+/**
+ * FEAT-023：本场模式门禁。
+ *
+ * 收件箱是开播账号的读操作，只有正式 B 站场次才允许发起：
+ * 本机彩排场次（show.isRehearsal）、宿主彩排模式（rehearsalHostActive）和本机彩排
+ * 部署（localRehearsal）都不读账号；抖音只读接入没有 B 站收件箱。
+ */
+function inboxPollAllowed(): boolean {
+  if (!show.isOnAir) return false;
+  if (localRehearsal || show.isRehearsal || rehearsalHostActive()) return false;
+  return settings.livePlatform === 'bilibili';
+}
+
+/**
+ * FEAT-023：跨场次迟到失效。
+ *
+ * 轮询发起时记下本场身份（show.currentSessionGeneration：换场就变），结果回来时身份
+ * 已变就把结果丢掉——上一场的迟到私信不投给新场。身份没变也再看一眼本场模式：
+ * 这一场期间变成彩排就不再投递。
+ */
+async function pollInbox(): Promise<void> {
+  if (!inboxPollAllowed()) return;
+  const session = show.currentSessionGeneration;
   const lease = beginBiliOperation();
-  void inBiliOperation(lease, () => social.newSince())
-    .then((lines) => { lease.assertCurrent(); if (lines.length) show.notifyInbox(lines); })
-    .catch(() => {})
-    .finally(() => lease.release());
-}, INBOX_EVERY_MS).unref?.();
+  try {
+    const lines = await inBiliOperation(lease, () => social.newSince());
+    lease.assertCurrent();
+    if (session !== show.currentSessionGeneration) return;
+    if (!inboxPollAllowed()) return;
+    if (lines.length) show.notifyInbox(lines);
+  } catch {
+    // 读不到就跳过这一轮，不影响直播。
+  } finally {
+    lease.release();
+  }
+}
+
+setInterval(() => { void pollInbox(); }, INBOX_EVERY_MS).unref?.();
 
 /** 她搜视频、看视频、在舞台上放视频（开播账号的 Cookie：AI 字幕要登录才给） */
 export const videos = new BiliVideos(cookie);

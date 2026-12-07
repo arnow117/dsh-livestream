@@ -3,7 +3,7 @@
  * said、audio 和 media 回执；preview 静音且不发送回执。
  */
 
-import { OWNED_OUTPUT_PROTOCOL, type BrainState, type CharacterManifest, type GameSource, type GameStatus, type StageEvent, type StageLiveEvent, type StageOrder, type StageOutputOwner, type StageUser, type TemplateManifest } from './protocol';
+import { MANAGED_STAGE_PROTOCOL, OWNED_OUTPUT_PROTOCOL, type BrainState, type CharacterManifest, type GameSource, type GameStatus, type StageEvent, type StageLiveEvent, type StageOrder, type StageOutputOwner, type StageUser, type TemplateManifest } from './protocol';
 import { applyPreviewDraft, clearPreviewDraft, registerDraftNotifier } from './layout';
 import { setDesignEditTarget, setDesignLocked } from './designEdit';
 import { ASSET_SLOTS, assetLimitOf, parseStagePreviewDraft, type AssetSlot, type StageDesignSnapshot } from '../shared/stageDesign';
@@ -58,6 +58,7 @@ export interface Line {
   timeline?: Array<{ chars: number; atMs: number }>;
   /** 嘉宾说的（Claude 小姐这些）：字幕写她的名字，大肥鱼的立绘不动嘴 */
   speaker?: string;
+  managed?: boolean;
 }
 
 /** 这句念到了第几毫秒：有在放的音频就读它的真实播放位置，不然按开始以来的时间 */
@@ -361,7 +362,116 @@ function onOwnedSay(event: Extract<StageEvent, { type: 'say' }> & { owner: Stage
   });
 }
 
+interface ManagedLine {
+  id: string; owner: StageOutputOwner; watcher: string; nonce: string; version: number;
+  player: HTMLAudioElement | null; timer: ReturnType<typeof setTimeout> | null;
+  revoked: boolean; started: boolean; played: boolean; rendered: boolean;
+  terminal: 'ended' | 'stopped' | 'not_started' | 'failed' | null;
+  receipt?: string;
+}
+let managedLine: ManagedLine | null = null;
+const managedAwaitingDom = new Set<ManagedLine>();
+const managedInvalidTurns = new Set<string>();
+const managedConsumed = new Set<string>();
+let managedDeadline = 0;
+let managedEpoch: string | null = null;
+let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+
+function managedKey(owner: StageOutputOwner): string { return JSON.stringify([owner.epoch, owner.turn]); }
+function managedFresh(): boolean { return Date.now() <= managedDeadline; }
+function resetManagedHeartbeat(): void {
+  managedDeadline = Date.now() + 35_000;
+  if (heartbeatTimer) clearTimeout(heartbeatTimer);
+  heartbeatTimer = setTimeout(() => { managedDeadline = 0; revokeManaged(); }, 35_000);
+}
+function stopManagedPlayer(item: ManagedLine): boolean {
+  const player = item.player;
+  if (!player) return true;
+  player.onplaying = null; player.onended = null; player.onerror = null; player.onloadedmetadata = null;
+  try { player.pause(); player.removeAttribute('src'); player.load(); } catch { return false; }
+  if (audio === player) { audio = null; audioLine = null; }
+  return true;
+}
+function finishManaged(item: ManagedLine, status: ManagedLine['terminal']): void {
+  if (item.revoked) return;
+  item.revoked = true;
+  if (item.timer) clearTimeout(item.timer);
+  pendingClick = null;
+  const clean = stopManagedPlayer(item);
+  item.terminal = clean ? status : null;
+  if (managedLine === item) managedLine = null;
+  managedAwaitingDom.add(item);
+  update((s) => ({ ...s, line: s.line?.id === item.id ? null : s.line, needsClick: false }));
+}
+function revokeManaged(owner?: StageOutputOwner): void {
+  const item = managedLine;
+  if (!item || (owner && managedKey(owner) !== managedKey(item.owner))) return;
+  finishManaged(item, item.played ? 'stopped' : 'not_started');
+}
+function postManagedReceipt(item: ManagedLine): void {
+  if (!item.receipt) return;
+  const body = item.receipt;
+  const until = Date.now() + 110_000;
+  const send = () => {
+    void fetch(`/stage-output/ack?token=${encodeURIComponent(token)}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body }).then((response) => {
+      if (!response.ok && Date.now() < until) setTimeout(send, 1000);
+    }).catch(() => { if (Date.now() < until) setTimeout(send, 1000); });
+  };
+  send();
+}
+/** Called after a React commit, only after checking the real subtitle DOM. */
+export function confirmManagedDom(): void {
+  if (typeof document === 'undefined') return;
+  if (managedLine && document.querySelector(`[data-managed-say="${CSS.escape(managedLine.id)}"]`)) managedLine.rendered = true;
+  for (const item of managedAwaitingDom) {
+    if (!item.terminal || document.querySelector(`[data-managed-say="${CSS.escape(item.id)}"]`)) continue;
+    managedAwaitingDom.delete(item);
+    item.receipt = JSON.stringify({ protocol: MANAGED_STAGE_PROTOCOL, receiptId: crypto.randomUUID(), watcherId: item.watcher, epoch: item.owner.epoch, turn: item.owner.turn, sayId: item.id, nonce: item.nonce, subtitle: item.rendered ? 'cleared' : 'never_rendered', audio: item.terminal });
+    postManagedReceipt(item);
+  }
+}
+function onManagedSay(event: Extract<StageEvent, { type: 'say' }> & { owner: StageOutputOwner; managed: NonNullable<Extract<StageEvent, { type: 'say' }>['managed']> }): void {
+  const { owner, managed } = event;
+  const key = JSON.stringify([owner.epoch, owner.turn, event.id]);
+  if (preview || managed.protocol !== MANAGED_STAGE_PROTOCOL || managed.watcherId !== watcherId || !watcherId || !managed.nonce || owner.epoch !== outputEpoch || !managedFresh() || managedInvalidTurns.has(managedKey(owner)) || managedConsumed.has(key)) return;
+  managedConsumed.add(key);
+  revokeManaged();
+  revokeOwned();
+  audio?.pause();
+  const item: ManagedLine = { id: event.id, owner, watcher: watcherId, nonce: managed.nonce, version: connectionVersion, player: null, timer: null, revoked: false, started: false, played: false, rendered: false, terminal: null };
+  managedLine = item;
+  const valid = () => {
+    const current = !item.revoked && item.version === connectionVersion && item.owner.epoch === outputEpoch
+      && item.watcher === watcherId && managedFresh() && !managedInvalidTurns.has(managedKey(owner));
+    if (!current && managedLine === item) revokeManaged();
+    return current;
+  };
+  const begin = (durationMs: number) => {
+    if (!valid()) return;
+    update((s) => ({ ...s, line: { id: event.id, text: event.text, mood: event.mood, startedAt: Date.now(), durationMs, timeline: event.timeline, speaker: event.speaker, managed: true } }));
+  };
+  const fallback = (status: 'not_started' | 'failed') => {
+    if (!valid()) return;
+    begin(event.estimateMs);
+    item.timer = setTimeout(() => { if (valid()) finishManaged(item, status); else if (managedLine === item) revokeManaged(); }, event.estimateMs);
+  };
+  if (!event.audio) return fallback('not_started');
+  const player = new Audio(`data:audio/mpeg;base64,${event.audio}`);
+  item.player = player; audio = player; audioLine = event.id;
+  player.onplaying = () => { if (!valid()) { if (managedLine === item) revokeManaged(); return; } item.started = true; begin(Number.isFinite(player.duration) ? player.duration * 1000 : event.estimateMs); };
+  player.onloadedmetadata = () => { if (valid() && item.started) begin(Number.isFinite(player.duration) ? player.duration * 1000 : event.estimateMs); };
+  player.onended = () => { if (valid() && item.started) finishManaged(item, 'ended'); };
+  player.onerror = () => { if (!valid()) return; if (!stopManagedPlayer(item)) { finishManaged(item, null); return; } item.player = null; fallback('failed'); };
+  item.played = true;
+  player.play().catch(() => { if (!valid()) return; if (!stopManagedPlayer(item)) { finishManaged(item, null); return; } item.player = null; fallback('failed'); });
+}
+
 function onSay(event: Extract<StageEvent, { type: 'say' }>): void {
+  if (event.managed) {
+    if (event.owner) onManagedSay(event as Extract<StageEvent, { type: 'say' }> & { owner: StageOutputOwner; managed: NonNullable<Extract<StageEvent, { type: 'say' }>['managed']> });
+    return;
+  }
+  revokeManaged();
   if (event.owner) return onOwnedSay(event as Extract<StageEvent, { type: 'say' }> & { owner: StageOutputOwner });
   audio?.pause();
   const begin = (durationMs: number) => update((s) => ({ ...s, line: { id: event.id, text: event.text, mood: event.mood, startedAt: Date.now(), durationMs, timeline: event.timeline, speaker: event.speaker } }));
@@ -408,8 +518,12 @@ export function unlockAudio(): void {
 
 let alertSeq = 0;
 
+function liveEventKey(event: StageLiveEvent): string {
+  return JSON.stringify([event.origin ?? 'platform', event.platform ?? '', event.id]);
+}
+
 function remember(event: StageLiveEvent): void {
-  const i = recent.findIndex((e) => e.id === event.id);
+  const i = recent.findIndex((e) => liveEventKey(e) === liveEventKey(event));
   if (i >= 0) recent[i] = event;
   else recent.push(event);
   if (recent.length > MAX_RECENT) recent.splice(0, recent.length - MAX_RECENT);
@@ -421,7 +535,7 @@ function replyItems(userIds: string[]): ReplyItem[] {
   // 同一位观众一轮里可能出现两次（先送礼又上舰）：只列一次
   for (const id of new Set(userIds)) {
     const event = recent.findLast((e) => e.user.id === id);
-    if (event) items.push({ key: `${event.id}`, event });
+    if (event) items.push({ key: liveEventKey(event), event });
   }
   return items.sort((a, b) => recent.indexOf(a.event) - recent.indexOf(b.event));
 }
@@ -507,7 +621,7 @@ function countLive(s: StageState, event: StageLiveEvent, isUpdate: boolean): Sta
   const value = event.kind === 'gift' || event.kind === 'superchat' ? event.yuan : event.kind === 'membership' ? GUARD_YUAN * Math.max(1, event.count) : 0;
   if (value > 0) {
     // 礼物连击：同一个 id 再来时是更新后的总数，按 id 记一份
-    supporters.set(event.id, { name: event.user.name, yuan: value });
+    supporters.set(liveEventKey(event), { name: event.user.name, yuan: value });
     const byName = new Map<string, number>();
     for (const { name, yuan } of supporters.values()) byName.set(name, (byName.get(name) ?? 0) + yuan);
     stats.supporters = [...byName].map(([name, yuan]) => ({ name, yuan: Math.round(yuan * 10) / 10 })).sort((x, y) => y.yuan - x.yuan);
@@ -548,7 +662,7 @@ export function dropFx(key: string): void {
 function onLive(event: StageLiveEvent, isUpdate: boolean): void {
   remember(event);
   if (event.kind !== 'chat') {
-    const before = state.alerts.find((a) => a.event.id === event.id)?.event;
+    const before = state.alerts.find((a) => liveEventKey(a.event) === liveEventKey(event))?.event;
     const tierUp = event.kind === 'gift' && before?.kind === 'gift' && giftTier(event.yuan) !== giftTier(before.yuan);
     if (!isUpdate || tierUp) fire(event);
   }
@@ -563,12 +677,12 @@ function onLive(event: StageLiveEvent, isUpdate: boolean): void {
   });
   if (event.kind === 'chat') {
     if (isUpdate) return;
-    update((s) => ({ ...s, chats: [...s.chats, { id: event.id, event, at: Date.now() }].slice(-MAX_CHATS) }));
+    update((s) => ({ ...s, chats: [...s.chats, { id: liveEventKey(event), event, at: Date.now() }].slice(-MAX_CHATS) }));
     return;
   }
   // 礼物连击：同 id 更新数量，不再弹一次
   update((s) => {
-    const existing = s.alerts.findIndex((a) => a.event.id === event.id);
+    const existing = s.alerts.findIndex((a) => liveEventKey(a.event) === liveEventKey(event));
     if (existing >= 0) {
       const alerts = s.alerts.slice();
       alerts[existing] = { ...alerts[existing], event };
@@ -610,22 +724,31 @@ function handle(event: StageEvent): void {
         location.reload();
         return;
       }
+      if (managedEpoch !== (event.outputEpoch ?? null)) { managedInvalidTurns.clear(); managedConsumed.clear(); managedEpoch = event.outputEpoch ?? null; }
       outputEpoch = event.outputEpoch ?? null;
       watcherId = event.watcherId ?? '';
+      if (event.managedProtocol === MANAGED_STAGE_PROTOCOL && watcherId) resetManagedHeartbeat();
       pageBuild ??= event.build;
       helloAt = Date.now();
       update((s) => ({ ...s, connected: true, character: event.character, template: event.template, design: event.design ?? null }));
       if (demo && !demoStarted) startDemo(event.character.name);
       return;
+    case 'stage-heartbeat':
+      if (event.watcherId === watcherId && watcherId) resetManagedHeartbeat();
+      return;
     case 'stage-design':
       // 主人保存了舞台设计：只更新设计字段，字幕、播放节点和 watchers 都不动
       return update((s) => ({ ...s, design: event.design }));
     case 'output':
+      revokeManaged();
+      if (event.epoch !== managedEpoch) { managedInvalidTurns.clear(); managedConsumed.clear(); managedEpoch = event.epoch; }
       revokeOwned();
       outputEpoch = event.epoch;
       localStageInvalidateHandler?.();
       return;
     case 'invalidate':
+      managedInvalidTurns.add(managedKey(event.owner));
+      revokeManaged(event.owner);
       return revokeOwned(event.owner);
     case 'say':
       if (event.owner && (!outputEpoch || event.owner.epoch !== outputEpoch)) return;
@@ -717,6 +840,7 @@ registerDraftNotifier(() => update((s) => ({ ...s })));
 // 绑定与设备状态由本机舞台控制模块在各自的 pagehide 里清空（旧凭证不自动恢复权限）。
 if (typeof window !== 'undefined') {
   addEventListener('pagehide', () => {
+    revokeManaged();
     activeSource?.close();
     activeSource = null;
     connectionVersion += 1;
@@ -776,12 +900,14 @@ if (preview) {
 
 export function connect(): void {
   if (state.phase === 'updating') setPhase('updating', { ms: UPDATING_MAX_MS, next: 'waiting' });
+  revokeManaged();
+  managedDeadline = 0;
   connectionVersion++;
   outputEpoch = null;
   watcherId = '';
   revokeOwned();
   activeSource?.close();
-  const source = new EventSource(`/events?token=${encodeURIComponent(token)}&outputProtocol=${OWNED_OUTPUT_PROTOCOL}${preview ? '&preview=1' : ''}`);
+  const source = new EventSource(`/events?token=${encodeURIComponent(token)}&outputProtocol=${OWNED_OUTPUT_PROTOCOL}&managedProtocol=${MANAGED_STAGE_PROTOCOL}${preview ? '&preview=1' : ''}`);
   activeSource = source;
   source.onmessage = (message) => {
     if (source !== activeSource) return;
@@ -793,6 +919,8 @@ export function connect(): void {
   };
   source.onerror = () => {
     if (source !== activeSource) return;
+    revokeManaged();
+    managedDeadline = 0;
     connectionVersion++;
     outputEpoch = null;
     watcherId = '';

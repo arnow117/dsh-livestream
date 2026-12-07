@@ -123,3 +123,19 @@ export function productClarifyText(candidates: ProductClarifyCandidates): string
   return `当前问题里的「${candidates.term}」对应目录里多件商品：${list}。先向观众澄清是哪一款；`
     + `观众明确选择之前，不要再查或念出其中任何一款的容量等资料（包括之前回合已经查过的资料），也不要用当前讲解商品代替观众的选择。`;
 }
+
+/** Resolve only a pronoun-only question against this show's current SKU. */
+export function resolveCurrentProduct(
+  inputs: ReadonlyArray<TrustedQueryInput>,
+  items: ReadonlyArray<ProductCatalogItem>,
+  currentId: string | null,
+  requestedId: string,
+): { kind: 'item'; id: string } | { kind: 'clarify'; text: string } {
+  const judgment = judgeProductQuestion(inputs, items);
+  if (judgment.kind === 'ambiguous') return { kind: 'clarify', text: productClarifyText(judgment.candidates) };
+  if (judgment.kind === 'none' && inputs.some((input) => /这(?:款|个|件|种)/.test(input.text))) {
+    if (!currentId || !items.some((item) => item.id === currentId)) return { kind: 'clarify', text: '当前没有可用的讲解商品，请先向观众澄清具体商品和规格，不要猜价格。' };
+    return { kind: 'item', id: currentId };
+  }
+  return { kind: 'item', id: requestedId };
+}

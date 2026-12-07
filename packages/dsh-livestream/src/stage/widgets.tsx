@@ -17,6 +17,9 @@ export function useStage(): StageState {
   return useSyncExternalStore(subscribe, getState);
 }
 
+/** 非真实平台输入在舞台上的来源标签：模拟观众与示例来源各自可辨。 */
+const ORIGIN_TEXT: Record<'simulated' | 'example', string> = { simulated: '模拟', example: '示例' };
+
 /** 值变成空以后再留 ms 毫秒（给退场动画）：返回 [还显示的值, 是不是在退场] */
 export function useLinger<T>(value: T | null, ms: number): [T | null, boolean] {
   const [kept, setKept] = useState<T | null>(value);
@@ -466,7 +469,8 @@ export function Subtitle({ options }: { options?: Record<string, unknown> }) {
   const state = useStage();
   const { line, reply } = state;
   const displayName = brandOf(state).displayName;
-  const [shown, ended] = useLinger(line, SUBTITLE_LINGER_MS);
+  const [lingered, ended] = useLinger(line, SUBTITLE_LINGER_MS);
+  const shown = !line && lingered?.managed ? null : lingered;
   const chars = useMemo(() => [...(shown?.text ?? '')], [shown?.text]);
   const [lit, setLit] = useState({ id: '', n: 0 });
   useEffect(() => {
@@ -492,7 +496,7 @@ export function Subtitle({ options }: { options?: Record<string, unknown> }) {
   const color = `var(--ls-sub-${(hashOf(shown.id) % SUB_COLORS) + 1})`;
   const mark = MOOD_MARK[shown.mood];
   return (
-    <div className={`ls-subtitle${ended ? ' ls-ended' : ''}${quoted ? ' ls-quoting' : ''}`} key={shown.id} data-mood={shown.mood || undefined} style={{ '--ls-sub': color } as React.CSSProperties}>
+    <div className={`ls-subtitle${ended ? ' ls-ended' : ''}${quoted ? ' ls-quoting' : ''}`} key={shown.id} data-managed-say={shown.managed ? shown.id : undefined} data-mood={shown.mood || undefined} style={{ '--ls-sub': color } as React.CSSProperties}>
       <span className="ls-speaker">{!ended && <Voice />}{shown.speaker ?? displayName}{mark && <i className="ls-mood-mark">{mark}</i>}</span>
       {quoted && (
         <div className="ls-quote" key={quoted.key}>
@@ -560,7 +564,7 @@ export function Chat({ options }: { options?: Record<string, unknown> }) {
             <div key={row.id} className={`ls-chat-row${focused ? ' ls-focused' : ''}${user.guard ? ` ls-row-guard ls-row-guard-${user.guard}` : ''}`}>
               <Avatar user={user} />
               <div className="ls-chat-body">
-                <div className="ls-chat-name"><Badge user={user} /><span className="ls-name">{user.name}</span>{focused && <em className="ls-replying"><Voice />正在回你</em>}</div>
+                <div className="ls-chat-name"><Badge user={user} /><span className="ls-name">{user.name}</span>{row.event.origin && <em className="ls-origin">{ORIGIN_TEXT[row.event.origin]}</em>}{focused && <em className="ls-replying"><Voice />正在回你</em>}</div>
                 {row.event.sticker ? <img className="ls-sticker" src={row.event.sticker} referrerPolicy="no-referrer" alt={row.event.text} /> : <div className="ls-chat-text">{row.event.text}</div>}
               </div>
             </div>
@@ -681,7 +685,7 @@ function ReplyCard({ item, i }: { item: ReplyItem; i: number }) {
     <div className={`ls-reply-card ls-reply-${e.kind}${e.kind === 'superchat' ? ` ls-sc-${scTier(e.yuan)}` : ''}`} style={{ '--i': i } as React.CSSProperties}>
       <Avatar user={e.user} />
       <div className="ls-reply-body">
-        <div className="ls-reply-name"><Badge user={e.user} /><span className="ls-name">{e.user.name}</span>{e.kind === 'superchat' && <b className="ls-reply-price">¥{e.yuan}</b>}</div>
+        <div className="ls-reply-name"><Badge user={e.user} /><span className="ls-name">{e.user.name}</span>{e.origin && <em className="ls-origin">{ORIGIN_TEXT[e.origin]}</em>}{e.kind === 'superchat' && <b className="ls-reply-price">¥{e.yuan}</b>}</div>
         {e.kind === 'chat' && e.sticker
           ? <img className="ls-sticker" src={e.sticker} referrerPolicy="no-referrer" alt={e.text} />
           : <p className={said ? undefined : 'ls-reply-act'}>{eventText(e)}</p>}

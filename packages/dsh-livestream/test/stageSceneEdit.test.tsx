@@ -29,6 +29,7 @@ const fixture = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/stage/store', () => ({
+  confirmManagedDom: () => {},
   assetUrl: () => '', connect: () => {}, preview: true, unlockAudio: () => {},
   subscribe: () => () => {}, getState: () => fixture.state,
   dropAlert: () => {}, energy: () => 0, litChars: () => '', mediaUrl: () => '',

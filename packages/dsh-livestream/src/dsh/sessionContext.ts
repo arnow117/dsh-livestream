@@ -32,7 +32,8 @@ import {
 } from '../shared/sessionContext';
 import { bindDirectory, readBoundedFile, readDiscoveredSkill, verifyDirectory, type DirectoryBinding, type DiscoveryReadHooks, type PathFailure } from './sessionContextPaths';
 import { parseSkillMarkdown, SKILL_LIMITS } from './sessionContextSkills';
-import { dataDir, hooks, settings, show } from './runtime';
+import { dataDir, hooks, settings, show, storeChannel, storeSessionControl } from './runtime';
+import type { StoreBinding } from './storeChannel';
 
 // ── 预算与目录常量 ────────────────────────────────────
 
@@ -126,6 +127,7 @@ export interface SessionContextSnapshot {
   skills: SessionSnapshotSkill[];
   issues: string[];
   createdAt: number;
+  storeBinding?: StoreBinding;
 }
 
 // ── 保存记录读取 ──────────────────────────────────────
@@ -905,6 +907,7 @@ export async function verifyManagedOnair(sessionId: string, binding?: { bound: b
   if (binding && !binding.bound) {
     return { ok: false, error: `该管理会话的受限绑定未就绪（${binding.note ?? '限制名单未安装'}）；本场不能开播，请重新创建会话` };
   }
+  if (snapshot.storeBinding && !storeSessionControl.isLightActive(sessionId, snapshot.storeBinding)) return { ok: false, error: '店铺会话不可用，请新开会话' };
   if (snapshot.platform !== settings.livePlatform) {
     return { ok: false, error: '直播平台与该会话创建时不一致，请先创建新的直播会话' };
   }
@@ -1135,6 +1138,7 @@ export function writeSnapshot(snapshot: SessionContextSnapshot): { ok: true } | 
     const temporary = join(dir, `.${snapshot.sessionId}.${Date.now().toString(36)}.tmp`);
     writeFileSync(temporary, serialized, { flag: 'wx', mode: 0o600 });
     renameSync(temporary, target);
+    snapshotlessSessions.delete(snapshot.sessionId);
     return { ok: true };
   } catch (error) {
     return { ok: false, error: (error as Error).message };
@@ -1205,7 +1209,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-const SNAPSHOT_FIELDS = ['schemaVersion', 'sessionId', 'revision', 'platform', 'presetId', 'effectiveCwd', 'cwdBinding', 'rootBindings', 'skills', 'issues', 'createdAt'] as const;
+const SNAPSHOT_FIELDS = ['schemaVersion', 'sessionId', 'revision', 'platform', 'presetId', 'effectiveCwd', 'cwdBinding', 'rootBindings', 'skills', 'issues', 'createdAt', 'storeBinding'] as const;
 const SNAPSHOT_HASH_PATTERN = /^[0-9a-f]{64}$/;
 const SNAPSHOT_SKILL_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SNAPSHOT_ROOT_ID_PATTERN = /^root-\d+$/;
@@ -1247,6 +1251,13 @@ function validateSnapshotContract(parsed: unknown, sessionId: string): { ok: tru
     if (!(SNAPSHOT_FIELDS as readonly string[]).includes(key)) return { ok: false, error: `快照包含未知字段：${key}` };
   }
   if (parsed.schemaVersion !== 1) return { ok: false, error: '快照版本无效' };
+  if (parsed.storeBinding !== undefined) {
+    const binding = parsed.storeBinding;
+    if (!isPlainRecord(binding) || Object.keys(binding).sort().join(',') !== 'bindingId,bindingRevision,channel,endpointId,skillBundleVersion,status,storeId'
+      || binding.status !== 'bound' || binding.channel !== 'live' || binding.skillBundleVersion !== '1.0.0'
+      || !['endpointId', 'storeId', 'bindingId'].every((key) => typeof binding[key] === 'string' && (binding[key] as string).length > 0 && (binding[key] as string).length <= 256)
+      || !Number.isSafeInteger(binding.bindingRevision) || (binding.bindingRevision as number) < 1) return { ok: false, error: '快照店铺绑定无效' };
+  }
   if (parsed.sessionId !== sessionId) return { ok: false, error: '快照归属会话不一致' };
   const revision = parsed.revision;
   if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) return { ok: false, error: '快照 revision 无效' };
@@ -1335,6 +1346,13 @@ export async function restoreManagedSnapshot(sessionId: string, loader?: unknown
     return { kind: 'invalid', error: disk.error };
   }
   const snapshot = disk.snapshot;
+  if (snapshot.storeBinding) {
+    const current = await storeChannel.binding();
+    const expected = snapshot.storeBinding;
+    if (current.status !== 'bound' || current.endpointId !== expected.endpointId || current.storeId !== expected.storeId
+      || current.bindingId !== expected.bindingId || current.bindingRevision !== expected.bindingRevision
+      || current.skillBundleVersion !== expected.skillBundleVersion) return { kind: 'invalid', error: '店铺绑定不可用或已变化' };
+  }
   const issues = [...snapshot.issues];
   if (snapshot.effectiveCwd && snapshot.cwdBinding) {
     if (await verifyDirectory(snapshot.cwdBinding)) issues.push('工作目录已失效（恢复时核查）');
@@ -1342,7 +1360,7 @@ export async function restoreManagedSnapshot(sessionId: string, loader?: unknown
   for (const root of snapshot.rootBindings) {
     if (await verifyDirectory(root.binding)) issues.push(`资料根 ${root.rootId} 已失效（恢复时核查）`);
   }
-  const composition = loader === undefined ? { ok: true as const } : checkHostComposition(loader);
+  const composition = loader === undefined ? { ok: true as const } : checkHostComposition(loader, !!snapshot.storeBinding);
   const restored: SessionContextSnapshot = { ...snapshot, issues };
   registerActiveSession(restored, composition);
   registerObservationSession(sessionId);
@@ -1418,6 +1436,10 @@ export function noteSessionTurn(sessionId: string, turn: number): void {
   if (existing.turn !== turn) existing.turn = turn;
 }
 
+export function wasSkillLoaded(sessionId: string, name: string): boolean {
+  return observations.get(sessionId)?.skills.get(name)?.status === 'loaded';
+}
+
 function sessionObservation(sessionId: string): SessionObservation | undefined {
   return observations.get(sessionId);
 }
@@ -1438,12 +1460,12 @@ export type SkillLoadResult =
   | { status: 'unavailable'; detail: string }
   | { status: 'denied'; detail: string };
 
-export function loadSkill(sessionId: string, name: unknown): SkillLoadResult {
+export function loadSkill(sessionId: string, name: unknown, frozenSkills?: readonly SessionSnapshotSkill[]): SkillLoadResult {
   const snapshot = snapshotForSession(sessionId);
   if (!snapshot) return { status: 'unavailable', detail: '这个会话没有启用的直播会话设置。' };
   const observed = observationFor(sessionId);
   if (typeof name !== 'string' || !name) return { status: 'denied', detail: '缺少 Skill 名称。' };
-  const skill = snapshot.skills.find((item) => item.name === name);
+  const skill = (frozenSkills ?? snapshot.skills).find((item) => item.name === name);
   if (!skill) return { status: 'unavailable', detail: `没有名为 ${name.slice(0, 64)} 的可加载 Skill。` };
   if (!skill.modelInvocable) return { status: 'denied', detail: `Skill ${skill.name} 已被 owner 设置为不可由模型加载。` };
   const budget = budgetFor(observed, observed.turn);
@@ -1616,10 +1638,11 @@ export async function readMaterial(sessionId: string, input: MaterialReadInput):
 const UNSUPPORTED_GLOBAL_PATTERN = /@deepseek-ai\/dsh-(tool-skill|skill-filesystem|skill|agent-instructions|tool-fs)$/;
 
 /** 有效全局 entry 检查：native tool-skill、默认扫描 filesystem 或 agent-instructions 启用/加载中即不支持 */
-export function checkHostComposition(loader: unknown): { ok: true } | { ok: false; reason: string } {
+export function checkHostComposition(loader: unknown, storeScoped = false): { ok: true } | { ok: false; reason: string } {
   if (!loader || typeof (loader as { entries?: unknown }).entries !== 'function') {
     return { ok: false, reason: '宿主缺少可检查的插件装载器' };
   }
+  if (storeScoped) return { ok: true }; // Fixed official profile: preset installs scoped restriction and content filter.
   for (const entry of (loader as { entries(): Iterable<{ options?: { name?: unknown }; disabled?: boolean; fiber?: unknown }> }).entries()) {
     const name = entry?.options?.name;
     if (typeof name !== 'string' || !UNSUPPORTED_GLOBAL_PATTERN.test(name)) continue;

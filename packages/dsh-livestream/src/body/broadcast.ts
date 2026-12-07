@@ -61,6 +61,7 @@ export class Broadcast {
   private stopPromise: Promise<void> | null = null;
   private mayOwnRoom = false;
   private mayOwnStream = false;
+  private generation = 0;
 
   constructor(private readonly options: BroadcastOptions) {}
 
@@ -77,6 +78,10 @@ export class Broadcast {
     return this.state.phase === 'streaming';
   }
 
+  get currentGeneration(): number {
+    return this.generation;
+  }
+
   private set(patch: Partial<BroadcastStatus>): void {
     const was = this.state.phase;
     this.state = { ...this.state, ...patch };
@@ -84,14 +89,15 @@ export class Broadcast {
     if (patch.step) this.options.log?.('info', `推流：${patch.step}`);
   }
 
-  /** 开播并推流；在后台跑，进度看 status()。已经在跑就什么也不做 */
-  start(): void {
+  /** 开播并推流。回调只接收这次已确认推上流的账号房间。 */
+  start(onRoomStarted?: (roomId: number) => void): void {
     if (this.hasActivity) return;
+    this.generation++;
     this.cancelled = false;
     this.set({ phase: 'preparing', step: '检查 B 站登录', faceQr: null, error: null, health: null });
     const lease = beginBiliOperation();
     this.pending++;
-    const running = inBiliOperation(lease, () => this.run()).catch((err) => {
+    const running = inBiliOperation(lease, () => this.run(onRoomStarted)).catch((err) => {
       if (this.cancelled) return;
       this.set({ phase: 'error', step: '', faceQr: null, error: (err as Error).message });
       this.options.log?.('warn', `推流失败：${(err as Error).message}`);
@@ -108,7 +114,7 @@ export class Broadcast {
     if (this.cancelled) throw new Error('推流准备已取消');
   }
 
-  private async run(): Promise<void> {
+  private async run(onRoomStarted?: (roomId: number) => void): Promise<void> {
     const cookie = await this.options.cookie();
     this.assertRunning();
     if (!cookie) throw new Error('还没有 B 站 Cookie：在设置里填上开播账号的 Cookie');
@@ -174,6 +180,7 @@ export class Broadcast {
     this.mayOwnStream = true;
     await startStreaming(this.obs, stream.addr, stream.code);
     this.assertRunning();
+    onRoomStarted?.(roomId);
     this.set({ phase: 'streaming', step: '推流中', startedAt: Date.now() });
     this.healthTimer = setInterval(() => void this.poll(), 2000);
   }
@@ -213,6 +220,7 @@ export class Broadcast {
         this.mayOwnRoom = true;
         obs = null;
         this.cancelled = false;
+        this.generation++;
         this.set({ phase: 'streaming', step: '推流中（插件重启后接上）', roomId, faceQr: null, error: null, health, startedAt: Date.now() });
         if (this.healthTimer) clearInterval(this.healthTimer);
         this.healthTimer = setInterval(() => void this.poll(), 2000);
@@ -230,6 +238,7 @@ export class Broadcast {
   /** 停推、下播；不确定的所属资源保持锁定，直到显式重试成功。 */
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
+    this.generation++;
     this.cancelled = true;
     const stopping = this.stopOwned().finally(() => {
       if (this.stopPromise === stopping) this.stopPromise = null;

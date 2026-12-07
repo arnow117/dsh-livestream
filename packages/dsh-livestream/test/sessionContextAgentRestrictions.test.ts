@@ -279,7 +279,8 @@ describe('managed session tool restrictions', () => {
     expect(restored).toContain('mute');
     expect(restored).toContain('look');
     expect(restored).toContain('send_dm');
-    expect(restored).toContain('game_side');
+    expect(restored).not.toContain('game_side');
+    expect(restored).not.toContain('game_state');
     expect(registry.get('view_profile', 'agent')).toBeDefined();
     expect(registry.get('mute', 'agent')).toBeDefined();
     // 解除绑定：限制解除、新增工具卸下

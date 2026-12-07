@@ -38,14 +38,42 @@ interface JournalFile {
   sessionCreates?: SessionCreateRecord[];
 }
 
+export interface SessionPlatformTarget {
+  readonly platform: 'bilibili' | 'douyin';
+  readonly roomId: string | null;
+  readonly revision: string;
+}
+
 export interface SessionCreateRecord {
+  /** 兼容路径没有准备号，以原 Session ID 作为台账操作键。 */
   preparationId: string;
   sessionId: string;
+  /** 原生创建使用的工作区。显式 cwd 不使用工作区。 */
   workspaceId: string | null;
+  /** 带准备编号的原请求身份。null 表示未选工作区，旧记录可能没有此字段。 */
+  requestedWorkspaceId?: string | null;
+  /** 原请求要替换的会话。null 表示普通创建，字段缺失表示旧记录未记载。 */
+  replaceSessionId?: string | null;
   preset: string;
   managed: boolean;
   state: 'running' | 'unknown' | 'settled';
   result: 'created' | 'failed' | null;
+  /** 本次请求实际使用的工作目录：核对原会话身份用（宿主按工作区解析后回填）。 */
+  cwd?: string | null;
+  /** 本次开始意图：彩排与平台主持的会话不互相顶替。 */
+  intent?: 'platform' | 'rehearsal';
+  /** 只有带原目标的记录才可被平台准备接管。旧记录继续用于核对原结果。 */
+  platformTarget?: SessionPlatformTarget;
+  /** 仅兼容路径有此字段。确认创建与允许开场分别记录。 */
+  unpreparedStageAllowed?: boolean;
+  /** 门店激活的历史回执，和原生创建结果独立。 */
+  storeActivation?: 'confirmed' | 'unconfirmed';
+}
+
+function validPlatformTarget(target: SessionPlatformTarget): boolean {
+  return !!target && (target.platform === 'bilibili' || target.platform === 'douyin')
+    && (target.roomId === null || typeof target.roomId === 'string')
+    && typeof target.revision === 'string' && /^(?:[a-f0-9]{24})?$/.test(target.revision);
 }
 
 function assertJsonText(value: unknown, depth = 0): void {
@@ -95,7 +123,21 @@ export class WorkbenchJournal {
       if (sessions !== undefined && (!Array.isArray(sessions) || !sessions.every((entry) => entry &&
         typeof entry.preparationId === 'string' && typeof entry.sessionId === 'string' &&
         (entry.workspaceId === null || typeof entry.workspaceId === 'string') && typeof entry.preset === 'string' && typeof entry.managed === 'boolean' &&
-        ['running', 'unknown', 'settled'].includes(entry.state) && [null, 'created', 'failed'].includes(entry.result)))) throw new Error('bad session journal');
+        (entry.requestedWorkspaceId === undefined || (
+          (entry.requestedWorkspaceId === null || (typeof entry.requestedWorkspaceId === 'string'
+            && entry.requestedWorkspaceId.length > 0 && entry.requestedWorkspaceId.length <= 128)) &&
+          (entry.workspaceId === null || entry.workspaceId === entry.requestedWorkspaceId))) &&
+        (entry.replaceSessionId === undefined || entry.replaceSessionId === null ||
+          (typeof entry.replaceSessionId === 'string' && entry.replaceSessionId.length > 0)) &&
+        ['running', 'unknown', 'settled'].includes(entry.state) && [null, 'created', 'failed'].includes(entry.result) &&
+        (entry.cwd === undefined || entry.cwd === null || typeof entry.cwd === 'string') &&
+        (entry.intent === undefined || entry.intent === 'platform' || entry.intent === 'rehearsal') &&
+        (entry.platformTarget === undefined || (entry.intent === 'platform' && validPlatformTarget(entry.platformTarget))) &&
+        (entry.storeActivation === undefined || (entry.result === 'created' &&
+          (entry.storeActivation === 'confirmed' || entry.storeActivation === 'unconfirmed'))) &&
+        (entry.unpreparedStageAllowed === undefined || (entry.preparationId === entry.sessionId && entry.platformTarget !== undefined
+          && typeof entry.unpreparedStageAllowed === 'boolean'
+          && (!entry.unpreparedStageAllowed || (entry.state === 'settled' && entry.result === 'created'))))))) throw new Error('bad session journal');
       this.records = raw.records;
       this.extra = { ...raw };
       this.diskBytes = bytes;
@@ -117,7 +159,9 @@ export class WorkbenchJournal {
   list(): WorkbenchOperationRecord[] { return this.records.map((entry) => ({ ...entry })); }
 
   sessionCreates(): SessionCreateRecord[] {
-    return ((this.extra.sessionCreates ?? []) as SessionCreateRecord[]).map((entry) => ({ ...entry }));
+    return ((this.extra.sessionCreates ?? []) as SessionCreateRecord[]).map((entry) => ({
+      ...entry, ...(entry.platformTarget ? { platformTarget: { ...entry.platformTarget } } : {}),
+    }));
   }
 
   saveSessionCreate(record: SessionCreateRecord): void {

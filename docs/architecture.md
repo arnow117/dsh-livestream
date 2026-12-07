@@ -11,12 +11,23 @@
 
 ## System at a Glance
 
-三条主链路分别是：
+```mermaid
+flowchart LR
+    Sources["B 站与抖音来源"] --> Hub["LiveHub"]
+    Hub --> Show["LiveShow"]
+    Simulator["本机模拟观众"] --> Show
+    Show --> Agent["Harness 主播会话"]
+    Store["智能门店线上投影"] --> Agent
+    Agent --> Show
+    Show --> Stage["独立舞台"]
+```
+
+平台采集、宿主运行时和舞台各自维护以下状态。
 
 1. `LiveConnection → createLiveSource → BiliLiveSource/DouyinLiveSource → LiveHub → LiveShow → Stage → StageServer/browser store`。Hub 按 source 身份丢弃迟到回调；B 站 source 有自己的重试，抖音 source 不自动重新订阅。
 2. owner SDK route 在 `dsh/index.ts` 装配 PublicChatHost，Agent 经 `runtime.publicChatBridge` 使用同一个 Host。抖音原事件经 `sourceIngress` 的 WeakMap 和 Hub 聚合前 listener 进入 Host，再由 trustedSender、controller、helper 处理。普通 ingest 或复制对象无法复制证明；bridge 清理按引用身份判断。
 3. Console/owner 设置请求经 index 到 runtime；`saveSettings` 的同目录临时文件 rename 成功后才发布内存。runtime import 可能初始化设置并构造 LiveShow/StageServer；监听由 `index.apply` 的 effect 启动。Stage 消费事件并发送 said/audio/media 回执；preview 静音且不回执。
-4. 舞台设计（[shared/stageDesign.ts](../packages/dsh-livestream/src/shared/stageDesign.ts) 契约）是独立于 settings 的版本化快照：owner multipart 路由写入 [dsh/stageDesign.ts](../packages/dsh-livestream/src/dsh/stageDesign.ts) 的 `stage-design-v1.json` 与私有资产目录（独占锁 + 临时清单 rename 提交，损坏保留文件并拒绝写入）。布局保留旧主画布与 PC 矩形，并可保存挂件的归一化位置、尺寸和首次编辑时的基准尺寸；编辑器预览通过绑定父窗口与来源的消息通道传递草稿与编辑目标（布置控件/调整主画布两个显式模式：控件模式主画布不参与任何指针，主画布模式控件让出指针整组挪动缩放），正式舞台只消费已保存快照。保存后 runtime 同步点名别名、经 `show.stage` 广播 `stage-design` 事件；新连的舞台页从 hello 拿同一快照。素材读取走 StageServer `/stage-design-assets/<id>`（舞台 token 只读、ID 在当前清单内）。浏览器设备采集只存在于顶层非预览舞台页（[pcMedia.ts](../packages/dsh-livestream/src/stage/pcMedia.ts)），轨道与设备信息不进保存、事件流或任何远端传输。
+4. 舞台设计（[shared/stageDesign.ts](../packages/dsh-livestream/src/shared/stageDesign.ts) 契约）是独立于 settings 的版本化快照：owner multipart 路由写入 [dsh/stageDesign.ts](../packages/dsh-livestream/src/dsh/stageDesign.ts) 的 `stage-design-v1.json` 与私有资产目录（独占锁 + 临时清单 rename 提交，损坏保留文件并拒绝写入）。布局保留旧主画布与 PC 矩形，并可保存挂件的归一化位置、尺寸和首次编辑时的基准尺寸；编辑器预览通过绑定父窗口与来源的消息通道传递草稿与编辑目标（布置控件/调整主画布两个显式模式：控件模式主画布不参与任何指针，主画布模式控件让出指针整组挪动缩放），正式舞台只消费已保存快照。保存后 runtime 同步点名别名、经 `show.stage` 广播 `stage-design` 事件；新连的舞台页从 hello 拿同一快照。素材读取走 StageServer `/stage-design-assets/<id>`（舞台 token 只读、ID 在当前清单内）。浏览器设备采集只存在于顶层非预览舞台页（[pcMedia.tsx](../packages/dsh-livestream/src/stage/pcMedia.tsx)），轨道与设备信息不进保存、事件流或任何远端传输。
 5. 本机舞台控制通道（[shared/localStage.ts](../packages/dsh-livestream/src/shared/localStage.ts) 契约）：owner 路由 `/api/dsh-livestream/local-stage`（[dsh/localStage.ts](../packages/dsh-livestream/src/dsh/localStage.ts) 进程内实例）经 `Stage.sendToWatcher` 只向当前绑定的可控窗口发 `local-stage-command`（不进 `Stage.latest`）；舞台经 StageServer `/local-stage/attach`（60 秒单次打开凭证、精确 Stage origin、单绑定）与 `/local-stage/report`（回执凭证 + reportSeq 单调）回传状态。绑定、凭证、命令序号与投影全是内存态，不落盘、不写日志；轨道与原始设备 ID 仍只在舞台窗口。随包试播素材由 `/local-stage-trial/{video.webm,game.html}` 提供（固定 MIME + nosniff + 有界 Range），只给试播渲染，不进正式媒体/游戏广播与任何业务写入。
 
 ## Responsibilities and Boundaries
@@ -34,6 +45,14 @@
 ## Implementations
 
 平台选择集中在 [platforms/index.ts](../packages/dsh-livestream/src/core/platforms/index.ts)，实现共同遵循 [LiveConnection](../packages/dsh-livestream/src/core/live.ts) 的契约。B 站与抖音的重试和订阅行为有实际差异，不能仅按名称合并为统一重连策略。增加平台时同时检查 LiveConnection union、factory、目标校验、UI 和测试。
+
+本机彩排直接创建主播会话。平台来源在各自适配器订阅，主人将指定来源接入本场后，才进入共享的事件、注意力和话题处理。舞台订阅与输入授权各自登记。新场使用统一主播预设，旧抖音会话保留原预设入口供恢复。人设按会话冻结，角色和舞台布局由展示层选择。可运行的来源、工具与角色扩展见 [贡献示例](../examples/README.md)。
+
+B 站推流由宿主在接受请求时关联原生会话。推流确认后，宿主发现的账号房间只用于该会话开场。开场跨过异步检查时，提交前再次核对推流归属。当前场通过门店恢复流程换会话后，关联随场次移交。控制台在舞台尚未开场时提供停止入口，宿主核对要停止的推流归属。自动谢幕后停推时，宿主再次核对触发收尾的推流和场次代次。[宿主路由](../packages/dsh-livestream/src/dsh/index.ts) · [推流生命周期](../packages/dsh-livestream/src/body/broadcast.ts)
+
+智能门店可为受管主播会话提供校验过的迎宾、导购正文以及本店线上商品。门店负责商品编辑、渠道绑定和报价投影。直播负责只读列表、本场选品、当前讲解商品与输出权限。创建、开播、话轮和舞台发布均按当时的绑定检查。授权失效时，用户可新开会话或下播重开，继续使用当前获准的门店。独立会话使用原有直播运营资料的前提是未配置门店，或同一直播渠道实例确认从未绑定。门店故障或撤权时继续提示不可用。[门店通道](../packages/dsh-livestream/src/dsh/storeChannel.ts) · [主播会话](../packages/dsh-livestream/src/dsh/sessionContextSessions.ts)
+
+带准备编号的创建记录保存 owner 请求中的工作区、换店时要替换的会话，以及原生创建实际使用的工作区。历史回执按原请求核对；注销检查按原生会话实际使用的工作区执行。显式 cwd 会话始终以原生目录为准。[创建回执](../packages/dsh-livestream/src/dsh/workbenchJournal.ts)
 
 公屏 trustedSender 按 schemaVersion 显式选择 frozen_http 与 session_http，Go request_builder 复用 session Client。普通文字的 TS 校验与 Go 请求构造都有约束；增加真实内容类型时，需要相应产品确认及全链契约，不能只放宽某一层文字校验。
 

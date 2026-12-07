@@ -10,6 +10,7 @@ import type {
   WorkbenchOperationView,
   WorkbenchRoomEvidence,
   WorkbenchServiceView,
+  WorkbenchStartIntent,
   WorkbenchView,
   WorkbenchVoiceEvidence,
 } from '../shared/workbench';
@@ -21,6 +22,10 @@ import type {
  * 语音（当前后端、模型、选中音色的实际短句合成 + 队列可接单）、弹幕连接
  * （真实订阅 + 采集器报告目标在播；由房间控制与直播连接状态给出，不再进本类）。
  * 房间与语音有效时即可开始本地舞台；采集只在「连接弹幕」时按需启动。
+ *
+ * FEAT-023：开始意图分两种。本机彩排（rehearsal）不需要选平台、保存房间或
+ * 连采集器，只要安装件可用、原操作没有未决结果、语音真的可用；平台主持
+ * （platform）仍要求房间与语音两项证据。两种意图各自持有准备身份，互不顶替。
  */
 
 const VOICE_EVIDENCE_TTL_MS = 5 * 60_000;
@@ -77,7 +82,13 @@ export class Workbench {
   private readonly installInvalid: boolean;
   private roomEvidence: WorkbenchRoomEvidence = { state: 'not_ready', roomId: null, reason: null, observedAt: null, expiresAt: null };
   private voiceEvidence: VoiceEvidenceInternal = { state: 'not_ready', model: null, voiceId: null, voiceLabel: null, reason: null, observedAt: null, expiresAt: null, monotonicExpiresAt: 0, instanceId: '', appliedVoiceId: '', snapshot: '' };
-  private preparation: { operationId: string; targetGeneration: string; sessionId: string | null } | null = null;
+  private preparation: {
+    operationId: string;
+    targetGeneration: string;
+    session: { id: string; workspaceId: string | null } | null;
+    intent: WorkbenchStartIntent;
+    legacyPlatform: boolean;
+  } | null = null;
   private uploadingVoice = false;
 
   constructor(options: WorkbenchOptions) {
@@ -106,6 +117,14 @@ export class Workbench {
 
   /** 安装件是否已经就位；没有安装件时工作台只剩 UI 与证据检查。 */
   get installed(): boolean { return this.manifest !== null || this.installInvalid; }
+
+  /**
+   * 本次准备的开始意图（FEAT-023）：没有准备时为 null。宿主用它核对
+   * 「准备的是哪一类」与「这一场要开哪一类」一致，不一致就拒绝开播。
+   */
+  get preparedIntent(): WorkbenchStartIntent | null {
+    return this.preparation?.intent ?? null;
+  }
 
   get candidate(): { id: string; version: string | null; installedAt: number | null } | null {
     if (!this.manifest) return null;
@@ -146,6 +165,12 @@ export class Workbench {
     const voiceError = this.voiceStillValid();
     if (roomError) blockers.push(roomError);
     if (voiceError) blockers.push(voiceError);
+    // FEAT-023：本机彩排的缺项单独一份：房间与采集都不在彩排的前提里
+    const rehearsalBlockers: string[] = [];
+    if (this.installInvalid) rehearsalBlockers.push('安装清单缺失或损坏，请保留原数据并核对安装版本');
+    if (this.journal.hasCorruptFile || this.journal.unresolved().length) rehearsalBlockers.push('存在未确认的原操作');
+    const rehearsalVoiceError = this.rehearsalVoiceError();
+    if (rehearsalVoiceError) rehearsalBlockers.push(rehearsalVoiceError);
     return {
       candidate: this.candidate,
       services: { collector: this.serviceView('collector'), voice: this.serviceView('voice') },
@@ -167,6 +192,7 @@ export class Workbench {
       operations: this.operationViews(),
       startable: blockers.length === 0,
       blockers,
+      rehearsal: { startable: rehearsalBlockers.length === 0, blockers: rehearsalBlockers },
       voices: this.voices.view(this.host.voiceSnapshot().appliedVoiceId),
     };
   }
@@ -370,18 +396,31 @@ export class Workbench {
   /**
    * 开始本地舞台前的复核（T004）：房间配置与语音证据有效即可，不要求采集在跑。
    * 返回 ok 时同时记录本次准备的身份与目标代次。
+   *
+   * FEAT-023：意图决定前提。本机彩排不查房间（彩排与平台、房间无关）；平台主持
+   * 仍要房间与语音两项证据。两种意图的准备身份互不顶替。
    */
-  verifyStart(): { ok: true; operationId: string } | { ok: false; error: string; code: string } {
+  verifyStart(intent: WorkbenchStartIntent = 'platform', legacyPlatform = false, expectedOperationId?: string): { ok: true; operationId: string } | { ok: false; error: string; code: string } {
     if (this.installInvalid) return { ok: false, error: '安装清单缺失或损坏，请保留原数据并核对安装版本', code: 'install_invalid' };
     if (this.journal.hasCorruptFile || this.journal.unresolved().length) return { ok: false, error: '存在未确认的原操作', code: 'operation_unknown' };
-    const roomError = this.roomStillValid();
-    if (roomError) return { ok: false, error: `房间尚未就绪：${roomError}`, code: 'room_not_ready' };
-    const voiceError = this.voiceStillValid();
-    if (voiceError) return { ok: false, error: `语音尚未就绪：${voiceError}`, code: 'voice_not_ready' };
-    const generation = this.targetGeneration();
-    if (!this.preparation || this.preparation.targetGeneration !== generation) {
-      this.preparation = { operationId: randomBytes(12).toString('hex'), targetGeneration: generation, sessionId: null };
+    if (intent === 'platform' && !legacyPlatform) {
+      const roomError = this.roomStillValid();
+      if (roomError) return { ok: false, error: `房间尚未就绪：${roomError}`, code: 'room_not_ready' };
+      const voiceError = this.voiceStillValid();
+      if (voiceError) return { ok: false, error: `语音尚未就绪：${voiceError}`, code: 'voice_not_ready' };
+    } else if (intent === 'rehearsal') {
+      const voiceError = this.rehearsalVoiceError();
+      if (voiceError) return { ok: false, error: `语音尚未就绪：${voiceError}`, code: 'voice_not_ready' };
     }
+    const generation = this.targetGeneration(intent);
+    const preparation = this.preparation;
+    const matching = preparation && preparation.targetGeneration === generation && preparation.intent === intent && preparation.legacyPlatform === legacyPlatform;
+    // Rechecking a pending operation must not replace a newer preparation.
+    if (expectedOperationId !== undefined && (!matching || preparation.operationId !== expectedOperationId)) {
+      return { ok: false, error: '准备身份不匹配', code: 'preparation_mismatch' };
+    }
+    if (matching) return { ok: true, operationId: preparation.operationId };
+    this.preparation = { operationId: randomBytes(12).toString('hex'), targetGeneration: generation, session: null, intent, legacyPlatform };
     return { ok: true, operationId: this.preparation.operationId };
   }
 
@@ -389,8 +428,19 @@ export class Workbench {
    * 开始舞台用的语音复核（T004）：证据仍有效时直接用；语音服务没准备、证据
    * 过期或配置变化时，按需启动语音并重新用当前 yovoice 配置真实试音。合成
    * 失败或原操作未决时原样报错，不盲目重试、不启动采集。
+   *
+   * FEAT-023：没装工作台的部署没有独占语音服务，彩排用本机语音后端
+   * （Mac 本地语音或已配置地址的 yovoice），不需要准备服务。
    */
-  async refreshVoiceForStart(): Promise<{ ok: true } | { ok: false; error: string }> {
+  async refreshVoiceForStart(intent: WorkbenchStartIntent = 'platform'): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (intent === 'rehearsal') {
+      const backend = this.host.voiceSnapshot().backend;
+      // Mac 本地语音不依赖任何服务；没装工作台时 yovoice 也不由这里准备
+      if (backend === 'macos' || !this.manifest) {
+        const error = this.rehearsalVoiceError();
+        return error ? { ok: false, error: `语音尚未就绪：${error}` } : { ok: true };
+      }
+    }
     const stale = this.voiceStillValid();
     if (!stale) return { ok: true };
     const snapshot = this.host.voiceSnapshot();
@@ -407,29 +457,61 @@ export class Workbench {
     return after ? { ok: false, error: `语音尚未就绪：${after}` } : { ok: true };
   }
 
-  bindSession(operationId: string, sessionId: string): boolean {
-    const ready = this.verifyStart();
-    if (!ready.ok || ready.operationId !== operationId || !this.preparation || this.preparation.sessionId) return false;
-    this.preparation.sessionId = sessionId;
+  /**
+   * 本机彩排的语音前提（FEAT-023）：装了工作台就用独占语音服务的真实证据；
+   * 没装就用本机语音后端。房间、采集与平台都不在彩排的前提里。
+   */
+  private rehearsalVoiceError(): string | null {
+    const backend = this.host.voiceSnapshot().backend;
+    // Mac 本地语音不需要任何服务
+    if (backend === 'macos') return null;
+    // 装了工作台：用独占语音服务的真实证据（缺项与恢复动作都在那里）
+    if (this.manifest) return this.voiceStillValid();
+    if (backend === 'yovoice') {
+      try {
+        if (yovoiceClient().status().blocked) return '上一个语音任务的终态无法确认，请检查服务状态后重试';
+      } catch {
+        return '语音队列不可用，请重新检查';
+      }
+      if (!process.env.YOVOICE_URL) return '语音服务还没有启动，请先配置 yovoice 服务地址';
+      return null;
+    }
+    return '本机彩排需要本机语音后端（Mac 本地语音或 yovoice）';
+  }
+
+  bindSession(operationId: string, sessionId: string, workspaceId: string | null): boolean {
+    const preparation = this.preparation;
+    if (!preparation) return false;
+    if (!this.verifyStart(preparation.intent, preparation.legacyPlatform, operationId).ok || preparation.session) return false;
+    preparation.session = { id: sessionId, workspaceId };
     return true;
   }
 
-  verifySession(sessionId: string): boolean {
+  verifiedSessionBinding(sessionId: string): { operationId: string; workspaceId: string | null } | null {
     const preparation = this.preparation;
-    if (!preparation || preparation.sessionId !== sessionId) return false;
-    const ready = this.verifyStart();
-    return ready.ok && ready.operationId === preparation.operationId && this.preparation === preparation;
+    if (preparation?.session?.id !== sessionId || !this.verifyStart(preparation.intent, preparation.legacyPlatform, preparation.operationId).ok) return null;
+    return { operationId: preparation.operationId, workspaceId: preparation.session.workspaceId };
+  }
+
+  verifySession(sessionId: string): boolean {
+    return this.verifiedSessionBinding(sessionId) !== null;
+  }
+
+  /** 作废准备身份，下一次开始可以重新准备；原操作结果继续保留在台账里。 */
+  invalidatePreparation(operationId?: string): void {
+    if (operationId === undefined || this.preparation?.operationId === operationId) this.preparation = null;
   }
 
   /**
    * 目标代次：已保存房间与语音配置、语音实例的组合（T004：采集启停和连接失败
    * 不换掉代次——场次绑定持续核对相同的目标与语音）。
+   *
+   * FEAT-023：彩排与平台、房间无关，代次里不含平台和房间——主人改采集配置
+   * 不该把正在准备的彩排顶掉；平台主持的代次保持原样。
    */
-  private targetGeneration(): string {
+  private targetGeneration(intent: WorkbenchStartIntent = 'platform'): string {
     const snapshot = this.host.voiceSnapshot();
-    return JSON.stringify([
-      this.host.target().platform,
-      this.roomEvidence.roomId,
+    const voice = [
       snapshot.model,
       snapshot.backend,
       snapshot.voice,
@@ -437,6 +519,12 @@ export class Workbench {
       snapshot.appliedVoiceId,
       this.services?.voiceInstanceId,
       this.voiceEvidence.instanceId,
+    ];
+    if (intent === 'rehearsal') return JSON.stringify(['rehearsal', ...voice]);
+    return JSON.stringify([
+      this.host.target().platform,
+      this.roomEvidence.roomId,
+      ...voice,
     ]);
   }
 
@@ -457,13 +545,16 @@ export class Workbench {
    * 下播收尾：先同步撤销并让在途房间连接失效（晚结果不得重新接管），再取消
    * 本场合成与预合成，断开本插件的订阅，最后退出本场启动的独占进程。
    * 业务终态与资源终态分别记录。
+   *
+   * FEAT-023：本机彩排结束时保留主人自己连的房间订阅（彩排没有房间），
+   * 只收掉本场与本任务启动的独占进程。
    */
-  async stopShow(): Promise<{ servicesStopped: boolean; operations: WorkbenchOperationView[] }> {
+  async stopShow(options?: { keepRoomSubscription?: boolean }): Promise<{ servicesStopped: boolean; operations: WorkbenchOperationView[] }> {
     this.revokeEvidence('本场已结束');
-    this.host.detachRoom();
+    if (!options?.keepRoomSubscription) this.host.detachRoom();
     this.host.endShow();
     await this.host.cancelSpeech();
-    this.host.disconnectRoom();
+    if (!options?.keepRoomSubscription) this.host.disconnectRoom();
     if (this.services) {
       await this.services.stop();
       const { setYovoiceEndpoint, resetYovoiceClient } = await import('../body/yovoiceTts');

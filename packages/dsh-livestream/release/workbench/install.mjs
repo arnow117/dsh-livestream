@@ -16,7 +16,7 @@ import { pipeline } from 'node:stream/promises';
 import {
   copyFile, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile,
 } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -76,6 +76,326 @@ async function copyTree(from, to) {
     await mkdir(dirname(target), { recursive: true });
     await copyFile(join(from, rel), target);
   }
+}
+
+/* ---------- 宿主依赖：标准 semver 口径 ---------- */
+
+/**
+ * 语义化版本：major.minor.patch[-prerelease][+build]。
+ * 解析失败返回 null：非法版本一律不当作兼容，也不当作 0。
+ */
+function parseVersion(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value).trim());
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] === undefined ? null : match[4].split('.'),
+  };
+}
+
+/** 预发布标识比较：数字标识小于字母标识；前缀相同时短的更小；正式版大于预发布。 */
+function comparePrerelease(left, right) {
+  if (left === null || right === null) return left === right ? 0 : (left === null ? 1 : -1);
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const a = left[index];
+    const b = right[index];
+    if (a === undefined) return -1;
+    if (b === undefined) return 1;
+    const aNumeric = /^\d+$/.test(a);
+    const bNumeric = /^\d+$/.test(b);
+    if (aNumeric && bNumeric) {
+      if (Number(a) !== Number(b)) return Number(a) < Number(b) ? -1 : 1;
+      continue;
+    }
+    if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+    if (a !== b) return a < b ? -1 : 1;
+  }
+  return 0;
+}
+
+/** 标准 semver 比较：预发布版本低于同号正式版。无法解析返回 null。 */
+function compareVersions(left, right) {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  if (!a || !b) return null;
+  return compareParsedVersions(a, b);
+}
+
+/** 已解析的两个版本之间的比较。 */
+function compareParsedVersions(a, b) {
+  for (const key of ['major', 'minor', 'patch']) {
+    if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+  }
+  return comparePrerelease(a.prerelease, b.prerelease);
+}
+
+/** 版本号分量：给了几段、预发布后缀是什么。 */
+function parseVersionParts(text) {
+  const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/.exec(String(text).trim());
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2] ?? 0),
+    patch: Number(match[3] ?? 0),
+    prerelease: match[4] === undefined ? null : match[4],
+    given: [match[1], match[2], match[3]].filter((part) => part !== undefined).length,
+  };
+}
+
+/** 一个比较器展开成标准比较器组：^ ~ >= <= > < = 与裸版本。 */
+function expandComparator(text) {
+  const match = /^(>=|<=|>|<|=|\^|~)?\s*(.+)$/.exec(text.trim());
+  if (!match) throw new Error(`无法解析的版本范围：${text}`);
+  const operator = match[1] ?? '';
+  const body = match[2].trim();
+  if (!body || body === '*' || body === 'x' || body === 'X') return [{ any: true }];
+  const parts = parseVersionParts(body);
+  if (!parts) throw new Error(`无法解析的版本范围：${text}`);
+  const exact = `${parts.major}.${parts.minor}.${parts.patch}${parts.prerelease ? `-${parts.prerelease}` : ''}`;
+  const upper = parts.given >= 2 ? `${parts.major}.${parts.minor + 1}.0` : `${parts.major + 1}.0.0`;
+  const full = parts.given >= 3;
+  if (operator === '^') {
+    // 上界按最左边的非零分量抬：^1.2.3→<2.0.0，^0.2.3→<0.3.0，^0.0.3→<0.0.4，^0.0→<0.1.0，^0→<1.0.0
+    let next;
+    if (parts.major > 0) next = `${parts.major + 1}.0.0`;
+    else if (parts.given >= 3) next = parts.minor > 0 ? `0.${parts.minor + 1}.0` : `0.0.${parts.patch + 1}`;
+    else if (parts.given === 2) next = `0.${parts.minor + 1}.0`;
+    else next = '1.0.0';
+    return [{ operator: '>=', version: exact }, { operator: '<', version: next }];
+  }
+  if (operator === '~') return [{ operator: '>=', version: exact }, { operator: '<', version: upper }];
+  if (operator === '>') return full ? [{ operator: '>', version: exact }] : [{ operator: '>=', version: upper }];
+  if (operator === '<=') return full ? [{ operator: '<=', version: exact }] : [{ operator: '<', version: upper }];
+  if (operator === '>=' || operator === '<') return [{ operator, version: exact }];
+  // '=' 与裸版本：完整版本按精确匹配，部分版本按区间。
+  return full ? [{ operator: '=', version: exact }] : [{ operator: '>=', version: exact }, { operator: '<', version: upper }];
+}
+
+/** 连字符范围：1.2.3 - 2.3.4。 */
+function expandHyphen(lowerText, upperText) {
+  const lower = parseVersionParts(lowerText);
+  const upper = parseVersionParts(upperText);
+  if (!lower || !upper) throw new Error(`无法解析的版本范围：${lowerText} - ${upperText}`);
+  const comparators = [{ operator: '>=', version: `${lower.major}.${lower.minor}.${lower.patch}` }];
+  if (upper.given >= 3) comparators.push({ operator: '<=', version: `${upper.major}.${upper.minor}.${upper.patch}` });
+  else comparators.push({ operator: '<', version: upper.given >= 2 ? `${upper.major}.${upper.minor + 1}.0` : `${upper.major + 1}.0.0` });
+  return comparators;
+}
+
+/** 版本范围 → 比较器组：组内 AND，组间 OR（||）。 */
+function parseRange(range) {
+  const text = String(range).trim();
+  if (!text || text === '*') return [[{ any: true }]];
+  return text.split('||').map((part) => {
+    const group = part.trim();
+    const hyphen = /^(.+?)\s+-\s+(.+)$/.exec(group);
+    if (hyphen) return expandHyphen(hyphen[1], hyphen[2]);
+    return group.split(/\s+/).filter(Boolean).flatMap((term) => expandComparator(term));
+  });
+}
+
+/** 一个比较器组是否接受该版本（含 npm 的预发布规则）。 */
+function groupSatisfies(version, group) {
+  if (group.every((comparator) => comparator.any)) return version.prerelease === null;
+  for (const comparator of group) {
+    if (comparator.any) continue;
+    const target = parseVersion(comparator.version);
+    if (!target) return false;
+    const diff = compareParsedVersions(version, target);
+    if (diff === null) return false;
+    if (comparator.operator === '>=' && diff < 0) return false;
+    if (comparator.operator === '>' && diff <= 0) return false;
+    if (comparator.operator === '<=' && diff > 0) return false;
+    if (comparator.operator === '<' && diff >= 0) return false;
+    if (comparator.operator === '=' && diff !== 0) return false;
+  }
+  if (version.prerelease !== null) {
+    // 预发布版本只有在同号三元组上存在带预发布后缀的比较器时才被接受：
+    // ^3.18.4 不接受 3.19.0-rc.1，0.2.2-rc.1 只接受 0.2.2-rc.1。
+    const allowed = group.some((comparator) => {
+      if (comparator.any) return false;
+      const target = parseVersion(comparator.version);
+      return target && target.prerelease !== null &&
+        target.major === version.major && target.minor === version.minor && target.patch === version.patch;
+    });
+    if (!allowed) return false;
+  }
+  return true;
+}
+
+/** 依赖范围判定：标准 semver 口径，预发布版本按 npm 规则单独处理。 */
+function satisfiesRange(version, range) {
+  const parsed = parseVersion(version);
+  if (!parsed) return false;
+  return parseRange(range).some((group) => groupSatisfies(parsed, group));
+}
+
+async function isPackageDirectory(directory) {
+  try { return (await stat(join(directory, 'package.json'))).isFile(); } catch { return false; }
+}
+
+/**
+ * 宿主依赖：按宿主真实的解析位置与 realpath 判定同版实例。
+ *
+ * 正式安装是复制安装：安装件落到版本目录后没有包管理器补依赖，
+ * 宿主提供的包就再也解析不到——直播预设挂着的 agent 入口因此起不来，
+ * 预设被宿主标成 broken，原生会话创建随之失败。这里按包管理器的做法，
+ * 把宿主正在用的那一份（同一实例，不是另抄一份）挂回安装件。
+ *
+ * 判定口径：
+ * - 解析基准是宿主 CLI 真正所在的位置（pnpm 布局下在 .pnpm 里），
+ *   按 Node 的 node_modules 顺序取最近的那一份，宿主进程加载的就是它；
+ * - 多个入口（平铺别名、pnpm 路径）指向同一 realpath 时是同一份实例，不算冲突；
+ * - 只有 realpath 不同的多份实例同时落在声明范围内才算冲突，无法确定同版实例；
+ * - 版本范围按标准 semver 判定，预发布版本按 npm 规则单独处理。
+ */
+
+/** 宿主依赖的解析基准：宿主 CLI 所在包优先，其次宿主根目录。 */
+async function hostResolutionBases(harnessRoot) {
+  const bases = [];
+  const hostPackage = join(harnessRoot, 'node_modules', '@deepseek-ai', 'dsh');
+  if (await isPackageDirectory(hostPackage)) bases.push(await realpath(hostPackage));
+  const binary = join(harnessRoot, 'node_modules', '.bin', 'dsh');
+  try {
+    if (await exists(binary)) bases.push(await realpath(binary));
+  } catch { /* 宿主命令不可读时退回宿主根目录 */ }
+  bases.push(harnessRoot);
+  return bases;
+}
+
+/** 从一个解析基准按 Node 的 node_modules 顺序找宿主真正在用的那一份。 */
+async function resolveFromBase(base, name) {
+  let current = base;
+  for (;;) {
+    const candidate = join(current, 'node_modules', name);
+    if (await isPackageDirectory(candidate)) {
+      const real = await realpath(candidate);
+      const meta = JSON.parse(await readFile(join(real, 'package.json'), 'utf8'));
+      return { realpath: real, version: typeof meta.version === 'string' ? meta.version : '' };
+    }
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/** 宿主依赖树里同一包的全部实例，按 realpath 去重。 */
+async function collectHostInstances(harnessRoot, name) {
+  const found = new Map();
+  const add = async (path) => {
+    if (!await isPackageDirectory(path)) return;
+    const real = await realpath(path);
+    if (found.has(real)) return;
+    const meta = JSON.parse(await readFile(join(real, 'package.json'), 'utf8'));
+    found.set(real, { realpath: real, version: typeof meta.version === 'string' ? meta.version : '' });
+  };
+  await add(join(harnessRoot, 'node_modules', name));
+  let entries = [];
+  try { entries = await readdir(join(harnessRoot, 'node_modules', '.pnpm')); } catch { entries = []; }
+  for (const entry of entries) {
+    await add(join(harnessRoot, 'node_modules', '.pnpm', entry, 'node_modules', name));
+  }
+  return found;
+}
+
+/** 插件声明的宿主依赖（peerDependencies）。 */
+async function readPeerRequirements(pluginRoot) {
+  const manifest = JSON.parse(await readFile(join(pluginRoot, 'package.json'), 'utf8'));
+  const peers = manifest.peerDependencies;
+  if (!peers || typeof peers !== 'object' || Array.isArray(peers)) return {};
+  return Object.fromEntries(Object.entries(peers).filter(([, range]) => typeof range === 'string'));
+}
+
+/**
+ * 解析插件声明的每一项宿主依赖，指向宿主正在用的那一份。
+ * 解析不到、版本不符或实例冲突都在这里明确失败，不留半装状态。
+ */
+async function resolveHostPeers(requirements, harnessRoot) {
+  const bases = await hostResolutionBases(harnessRoot);
+  const resolved = [];
+  for (const [name, range] of Object.entries(requirements)) {
+    let host = null;
+    for (const base of bases) {
+      host = await resolveFromBase(base, name);
+      if (host) break;
+    }
+    if (!host) {
+      throw new Error(`宿主没有提供插件声明的依赖 ${name}（${range}）：安装件无法装载直播预设，候选未激活`);
+    }
+    if (!satisfiesRange(host.version, range)) {
+      throw new Error(`宿主提供的 ${name}@${host.version} 不满足插件声明的 ${range}：安装件无法装载直播预设，候选未激活`);
+    }
+    const instances = await collectHostInstances(harnessRoot, name);
+    const acceptable = [...instances.values()].filter((item) => satisfiesRange(item.version, range));
+    const distinct = [...new Set(acceptable.map((item) => item.realpath))];
+    if (distinct.length > 1) {
+      throw new Error(`宿主依赖树里有多个 ${name}（${range}）的不同实例，安装器无法确定宿主正在用的那一份，候选未激活：${distinct.join('、')}`);
+    }
+    if (distinct.length === 1 && distinct[0] !== host.realpath) {
+      throw new Error(`宿主依赖树里符合 ${name}（${range}）的实例不是宿主自身解析到的那一份，候选未激活`);
+    }
+    resolved.push({ name, range, version: host.version, realpath: host.realpath });
+  }
+  return resolved;
+}
+
+/**
+ * 把宿主依赖挂进版本目录：<version>/node_modules/<name> → 宿主真实实例。
+ *
+ * 每个版本目录自己绑定一份：宿主提供的包由宿主共享，但绑定是版本自己的，
+ * 上一版与回退后的版本不会互相覆盖，也不会在安装失败时改动活动版本的环境。
+ * 已经指向同一实例时不重写（同版重装不产生新的符号链接），
+ * 挂载点上已有非本安装器创建的内容时拒绝删除，保留原样。
+ */
+async function bindHostPeers(versionRoot, peers) {
+  const bindings = [];
+  for (const peer of peers) {
+    const link = join(versionRoot, 'node_modules', peer.name);
+    await mkdir(dirname(link), { recursive: true });
+    let existing = null;
+    try { existing = await lstat(link); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (existing && !existing.isSymbolicLink()) {
+      throw new Error(`宿主依赖挂载点已有非本安装器创建的内容：${link}；请人工核对后再安装`);
+    }
+    if (existing && await realpath(link) === peer.realpath) {
+      bindings.push({ ...peer });
+      continue;
+    }
+    const temporary = `${link}.${randomBytes(8).toString('hex')}.tmp`;
+    try {
+      await symlink(relative(dirname(link), peer.realpath), temporary);
+      await rename(temporary, link);
+    } finally { await rm(temporary, { force: true }); }
+    bindings.push({ ...peer });
+  }
+  return bindings;
+}
+
+/**
+ * 版本目录里的环境绑定记录：宿主依赖不是安装件的内容（不在内容清单里），
+ * 但要能逐件核对“这个版本用的是宿主哪一份、声明来自谁”。内容不变时不重写。
+ */
+async function writePeerBindings(versionRoot, bindings) {
+  const payload = JSON.stringify({
+    schemaVersion: 1,
+    peers: bindings.map((peer) => ({
+      name: peer.name,
+      range: peer.range,
+      version: peer.version,
+      source: peer.source,
+      link: `node_modules/${peer.name}`,
+      realpath: peer.realpath,
+    })),
+  }, null, 2);
+  const file = join(versionRoot, '.host-peers.json');
+  try { if (await readFile(file, 'utf8') === payload) return; } catch { /* 没有记录就写 */ }
+  const temporary = `${file}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    await writeFile(temporary, payload, { flag: 'wx', mode: 0o600 });
+    await rename(temporary, file);
+  } finally { await rm(temporary, { force: true }); }
 }
 
 /** 固定来源的下载：限制重定向到核准来源、限制大小、校验摘要、临时路径后原子发布。 */
@@ -245,6 +565,9 @@ async function verifyContents() {
   }
   return digest(await readFile(join(here, 'contents-manifest.json')));
 }
+
+/** 安装回执：本次安装实际就位的宿主依赖等事实。 */
+const installReceipt = {};
 
 async function prepare(args, installRoot, voiceData, collectorData, manifest) {
   const component = (id) => {
@@ -516,6 +839,10 @@ async function main() {
       if (locked.dev !== exact.dev || locked.ino !== exact.ino) throw new Error('安装锁身份已变化');
     }
     await journalCheck(args);
+    // 预检宿主依赖：宿主提供不了、版本不符或实例冲突时先明确失败，
+    // 不做重活也不留半装状态（下面每个版本目录自己绑定，失败不波及活动版本）。
+    const requirements = await readPeerRequirements(join(here, 'plugin'));
+    const hostPeers = await resolveHostPeers(requirements, args.harnessRoot);
     const baseExists = await exists(base);
     if (baseExists && !(await lstat(base)).isDirectory()) throw new Error('工作台根目录归属不可验证');
     const current = join(base, 'current');
@@ -556,10 +883,29 @@ async function main() {
       if (active === null) throw new Error('没有可回退的活动版本');
       const target = await linkTarget(previous);
       if (!target || target === active) throw new Error('没有可验证的前一版本');
-      await verifyVersion(resolveTarget(target), base, manifest);
+      const targetRoot = resolveTarget(target);
+      await verifyVersion(targetRoot, base, manifest);
+      // 回退按目标版本自己的需要绑定宿主依赖：上一版是旧安装器装的，那里没挂过。
+      // 目标版本自己声明的依赖按它的声明范围核对；已知旧版的声明不完整
+      // （FEAT-023 返修前只写了一部分），所以再按本次候选的声明补齐其余项，
+      // 并在回执里逐项标明来源，不把本次候选的声明冒充成目标版本的。
+      const targetRequirements = await readPeerRequirements(join(targetRoot, 'plugin'));
+      const rollbackRequirements = { ...requirements, ...targetRequirements };
+      const rollbackPeers = await resolveHostPeers(rollbackRequirements, args.harnessRoot);
+      const restoredPeers = await bindHostPeers(targetRoot, rollbackPeers.map((peer) => ({
+        ...peer,
+        source: Object.hasOwn(targetRequirements, peer.name) ? 'version' : 'current-installer',
+      })));
+      await writePeerBindings(targetRoot, restoredPeers);
       await journalCheck(args);
       await rotateActivation(base, current, previous, active, target, 'rollback');
-      console.log(JSON.stringify({ rolledBack: true, current: target, previous: active }));
+      console.log(JSON.stringify({
+        rolledBack: true, current: target, previous: active,
+        hostPeers: restoredPeers.map((peer) => `${peer.name}@${peer.version}`),
+        hostPeerBindings: restoredPeers.map((peer) => ({
+          name: peer.name, range: peer.range, version: peer.version, source: peer.source, realpath: peer.realpath,
+        })),
+      }));
       return;
     }
     if (!baseExists) {
@@ -571,22 +917,35 @@ async function main() {
     const collector = old ? resolve(old.root, old.collector.dataDir) : join(base, 'runtime', 'collector-data');
     const finalRoot = join(base, 'versions', identity);
     if (await exists(finalRoot)) {
+      // 同版重装：版本目录已经在位，只补齐环境绑定。绑定已经是同一实例时不重写，
+      // 挂载点上有人放的内容不删除，直接拒绝。
+      installReceipt.hostPeers = await bindHostPeers(finalRoot, hostPeers.map((peer) => ({ ...peer, source: 'version' })));
+      await writePeerBindings(finalRoot, installReceipt.hostPeers);
       await verifyVersion(finalRoot, base, manifest);
     } else {
       const stage = join(base, 'versions', `.staged-${identity}-${randomBytes(8).toString('hex')}`);
       await mkdir(stage);
-      await prepare({ ...args, finalRoot, base, identity }, stage, voice, collector, manifest);
-      const contents = await readFile(join(here, 'contents-manifest.json'));
-      await writeFile(join(stage, '.contents-manifest.json'), contents, { flag: 'wx' });
-      await copyFile(join(here, 'assets.json'), join(stage, '.assets.json'), constants.COPYFILE_EXCL);
-      const engine = manifest.components.find((item) => item.id === 'voice-engine');
-      const engineCopy = join(stage, '.verified-assets', engine.archive);
-      await mkdir(dirname(engineCopy), { recursive: true });
-      await copyFile(join(here, engine.archive), engineCopy, constants.COPYFILE_EXCL);
-      const data = JSON.parse(await readFile(join(stage, 'workbench.json'), 'utf8'));
-      const marker = { identity, browserSha256: await fileDigest(join(stage, data.browser.executable)), runtimeSha256: await fileDigest(join(stage, 'workbench.json')) };
-      await writeFile(join(stage, '.publication-ready.json'), JSON.stringify(marker), { flag: 'wx' });
-      await rename(stage, finalRoot);
+      try {
+        await prepare({ ...args, finalRoot, base, identity }, stage, voice, collector, manifest);
+        const contents = await readFile(join(here, 'contents-manifest.json'));
+        await writeFile(join(stage, '.contents-manifest.json'), contents, { flag: 'wx' });
+        await copyFile(join(here, 'assets.json'), join(stage, '.assets.json'), constants.COPYFILE_EXCL);
+        const engine = manifest.components.find((item) => item.id === 'voice-engine');
+        const engineCopy = join(stage, '.verified-assets', engine.archive);
+        await mkdir(dirname(engineCopy), { recursive: true });
+        await copyFile(join(here, engine.archive), engineCopy, constants.COPYFILE_EXCL);
+        const data = JSON.parse(await readFile(join(stage, 'workbench.json'), 'utf8'));
+        const marker = { identity, browserSha256: await fileDigest(join(stage, data.browser.executable)), runtimeSha256: await fileDigest(join(stage, 'workbench.json')) };
+        await writeFile(join(stage, '.publication-ready.json'), JSON.stringify(marker), { flag: 'wx' });
+        await rename(stage, finalRoot);
+      } catch (error) {
+        // 半装状态不留：暂存目录是本次安装器自己建的，失败就清掉，重试从干净状态开始。
+        await rm(stage, { recursive: true, force: true });
+        throw error;
+      }
+      // 宿主提供的依赖随版本就位：没有它们，预设里的 agent 入口起不来。
+      installReceipt.hostPeers = await bindHostPeers(finalRoot, hostPeers.map((peer) => ({ ...peer, source: 'version' })));
+      await writePeerBindings(finalRoot, installReceipt.hostPeers);
       await verifyVersion(finalRoot, base, manifest);
     }
     await journalCheck(args);
@@ -609,7 +968,13 @@ async function main() {
     if (active !== `versions/${identity}`) {
       await rotateActivation(base, current, previous, active, 'versions/' + identity, 'install');
     }
-    console.log(JSON.stringify({ installed: true, harnessLinked: true, identity, installRoot: finalRoot, pluginRoot: join(current, 'plugin') }));
+    console.log(JSON.stringify({
+      installed: true, harnessLinked: true, identity, installRoot: finalRoot, pluginRoot: join(current, 'plugin'),
+      hostPeers: installReceipt.hostPeers.map((peer) => `${peer.name}@${peer.version}`),
+      hostPeerBindings: installReceipt.hostPeers.map((peer) => ({
+        name: peer.name, range: peer.range, version: peer.version, source: peer.source, realpath: peer.realpath,
+      })),
+    }));
   } finally { for (const fd of locks.reverse()) await fd.close(); }
 }
 
