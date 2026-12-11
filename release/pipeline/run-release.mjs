@@ -32,6 +32,8 @@ import {
   writeJsonAtomic, writeSha256Sums,
 } from './lib.mjs';
 import { assertNoPathLeaks } from './path-guard.mjs';
+import { assemblePluginRoot } from './plugin-root.mjs';
+import { assertPublicArchive, assertPublicPluginRoot, validatePublicPolicy } from '../../packages/dsh-livestream/release/workbench/registration-variant.mjs';
 
 
 const PIPELINE_ROOT = new URL('.', import.meta.url).pathname;
@@ -41,16 +43,14 @@ const PACKAGE_TIMEOUT_MS = 20 * 60 * 1000;
 const INSTALL_TIMEOUT_MS = 40 * 60 * 1000;
 const EXTRACT_TIMEOUT_MS = 5 * 60 * 1000;
 
-/** 插件根组装的固定成员：与 local-trial/package-input 的形状一致。 */
-const PLUGIN_ROOT_COPIES = Object.freeze(['package.json', 'LICENSE', 'README.md', 'cordis.patch.yml']);
-const PLUGIN_ROOT_TREES = Object.freeze(['assets', 'stage']);
-
 function parseFlags(argv, usage) {
   const flags = {};
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     if (!key.startsWith('--')) throw new Error(`未知参数：${key}\n${usage}`);
-    flags[key.slice(2)] = argv[++index] ?? '';
+    const name = key.slice(2);
+    if (name === 'expect-public') { flags[name] = true; continue; }
+    flags[name] = argv[++index] ?? '';
   }
   return flags;
 }
@@ -88,7 +88,9 @@ const USAGE_BUILD = 'build --source <packages/dsh-livestream 目录> --out <产�
 async function build(argv) {
   const flags = parseFlags(argv, USAGE_BUILD);
   requireFlags(flags, ['source', 'out'], USAGE_BUILD);
+  if (Object.keys(flags).some((key) => !['source', 'out', 'expect-manifest'].includes(key))) throw new Error('unknown build option');
   const source = resolve(flags.source);
+  validatePublicPolicy(await (await import('node:fs/promises')).readFile(join(source, 'src/publicChat/httpHelper/registration_policy.json')));
   const out = resolve(flags.out);
   if (await exists(out)) throw new Error(`产物目录已存在：${out}（build 会清空该目录，必须给新目录）`);
   await mkdir(out, { recursive: true });
@@ -101,29 +103,7 @@ async function build(argv) {
     timeoutMs: BUILD_TIMEOUT_MS,
   });
 
-  const pluginRoot = join(out, 'plugin-root');
-  const builtLib = join(pluginRoot, 'lib');
-  await mkdir(builtLib, { recursive: true });
-  for (const entry of await readdir(out, { withFileTypes: true })) {
-    if (entry.name === 'plugin-root' || entry.name.startsWith('plugin-root.manifest')) continue;
-    if (entry.isDirectory()) {
-      await cp(join(out, entry.name), join(builtLib, entry.name), { recursive: true });
-    } else if (entry.isFile()) {
-      await copyFile(join(out, entry.name), join(builtLib, entry.name));
-    } else {
-      throw new Error(`构建产物里有特殊文件：${entry.name}`);
-    }
-  }
-  for (const name of PLUGIN_ROOT_COPIES) {
-    await copyFile(join(source, name), join(pluginRoot, name));
-  }
-  for (const name of PLUGIN_ROOT_TREES) {
-    await cp(join(source, name), join(pluginRoot, name), { recursive: true, verbatimSymlinks: false });
-  }
-
-  const manifestPath = join(out, 'plugin-root.manifest.json');
-  const digests = await digestTree(pluginRoot);
-  await writeJsonAtomic(manifestPath, { schemaVersion: 1, pluginRoot: digests });
+  const { pluginRoot, manifestPath, digests } = await assemblePluginRoot(source, out);
   if (flags['expect-manifest']) {
     const expected = (await readJson(flags['expect-manifest'])).pluginRoot;
     const problems = diffDigests(expected, digests);
@@ -136,6 +116,8 @@ const USAGE_PACKAGE = 'package --plugin-root <目录> --assets <固定资产根>
 async function packageRelease(argv) {
   const flags = parseFlags(argv, USAGE_PACKAGE);
   requireFlags(flags, ['plugin-root', 'assets', 'output', 'pkg-dir'], USAGE_PACKAGE);
+  if (Object.keys(flags).some((key) => !['plugin-root', 'assets', 'output', 'pkg-dir'].includes(key))) throw new Error('unknown package option');
+  await assertPublicPluginRoot(resolve(flags['plugin-root']));
   const output = resolve(flags.output);
   if (!output.endsWith('.tar.gz')) throw new Error('--output 必须以 .tar.gz 结尾');
   if (await exists(output)) throw new Error(`输出已存在：${output}`);
@@ -180,6 +162,7 @@ async function verifyPackage(argv) {
   const members = await archiveMembers(archive);
   assertNoForbiddenMembers(members);
   await assertNoPathLeaks(archive);
+  if (flags['expect-public']) await assertPublicArchive(archive);
   const result = { archive, installIdentity: identity, archiveSha256, members: members.length };
   if (flags['plugin-root-manifest']) {
     const expected = (await readJson(flags['plugin-root-manifest'])).pluginRoot;
@@ -224,6 +207,7 @@ async function deliver(argv) {
   const members = await archiveMembers(archive);
   assertNoForbiddenMembers(members);
   await assertNoPathLeaks(archive);
+  await assertPublicArchive(archive);
 
   await mkdir(out, { recursive: true, mode: 0o700 });
   const fileName = `${record.releaseId}.tar.gz`;

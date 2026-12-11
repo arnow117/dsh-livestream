@@ -33,7 +33,7 @@ import {
 import { bindDirectory, readBoundedFile, readDiscoveredSkill, verifyDirectory, type DirectoryBinding, type DiscoveryReadHooks, type PathFailure } from './sessionContextPaths';
 import { parseSkillMarkdown, SKILL_LIMITS } from './sessionContextSkills';
 import { dataDir, hooks, settings, show, storeChannel, storeSessionControl } from './runtime';
-import type { StoreBinding } from './storeChannel';
+import { sameStoreBinding, validStoreVersion, type StoreBinding, type StoreBundleIdentity, type StoreSkill } from './storeChannel';
 
 // ── 预算与目录常量 ────────────────────────────────────
 
@@ -128,6 +128,7 @@ export interface SessionContextSnapshot {
   issues: string[];
   createdAt: number;
   storeBinding?: StoreBinding;
+  storeBundle?: { identity: StoreBundleIdentity; skills: StoreSkill[] };
 }
 
 // ── 保存记录读取 ──────────────────────────────────────
@@ -1131,6 +1132,7 @@ export function writeSnapshot(snapshot: SessionContextSnapshot): { ok: true } | 
     let total = 0;
     for (const name of names) total += lstatSync(join(dir, name), { throwIfNoEntry: false })?.size ?? 0;
     const serialized = JSON.stringify(snapshot);
+    if (Buffer.byteLength(serialized, 'utf8') > SNAPSHOT_LIMITS.maxFileBytes) return { ok: false, error: '会话快照超出大小预算' };
     if (total + Buffer.byteLength(serialized) > SNAPSHOT_LIMITS.maxTotalBytes) {
       return { ok: false, error: '快照目录容量已满，请让 owner 处理旧记录' };
     }
@@ -1209,7 +1211,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-const SNAPSHOT_FIELDS = ['schemaVersion', 'sessionId', 'revision', 'platform', 'presetId', 'effectiveCwd', 'cwdBinding', 'rootBindings', 'skills', 'issues', 'createdAt', 'storeBinding'] as const;
+const SNAPSHOT_FIELDS = ['schemaVersion', 'sessionId', 'revision', 'platform', 'presetId', 'effectiveCwd', 'cwdBinding', 'rootBindings', 'skills', 'issues', 'createdAt', 'storeBinding', 'storeBundle'] as const;
 const SNAPSHOT_HASH_PATTERN = /^[0-9a-f]{64}$/;
 const SNAPSHOT_SKILL_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SNAPSHOT_ROOT_ID_PATTERN = /^root-\d+$/;
@@ -1254,9 +1256,26 @@ function validateSnapshotContract(parsed: unknown, sessionId: string): { ok: tru
   if (parsed.storeBinding !== undefined) {
     const binding = parsed.storeBinding;
     if (!isPlainRecord(binding) || Object.keys(binding).sort().join(',') !== 'bindingId,bindingRevision,channel,endpointId,skillBundleVersion,status,storeId'
-      || binding.status !== 'bound' || binding.channel !== 'live' || binding.skillBundleVersion !== '1.0.0'
+      || binding.status !== 'bound' || binding.channel !== 'live' || !validStoreVersion(binding.skillBundleVersion)
       || !['endpointId', 'storeId', 'bindingId'].every((key) => typeof binding[key] === 'string' && (binding[key] as string).length > 0 && (binding[key] as string).length <= 256)
       || !Number.isSafeInteger(binding.bindingRevision) || (binding.bindingRevision as number) < 1) return { ok: false, error: '快照店铺绑定无效' };
+  }
+  if (parsed.storeBinding && parsed.storeBundle === undefined && (parsed.storeBinding as Record<string, unknown>).skillBundleVersion !== '1.0.0') return { ok: false, error: '旧快照岗位版本无效' };
+  if (parsed.storeBundle !== undefined) {
+    const bundle = parsed.storeBundle;
+    if (!parsed.storeBinding || !isPlainRecord(bundle) || Object.keys(bundle).sort().join(',') !== 'identity,skills' || !isPlainRecord(bundle.identity)
+      || Object.keys(bundle.identity).sort().join(',') !== 'manifestSha256,version' || !validStoreVersion(bundle.identity.version)
+      || typeof bundle.identity.manifestSha256 !== 'string' || !SNAPSHOT_HASH_PATTERN.test(bundle.identity.manifestSha256)
+      || !Array.isArray(bundle.skills) || bundle.skills.length !== 2) return { ok: false, error: '快照店铺岗位包无效' };
+    const ids = new Set<string>();
+    for (const skill of bundle.skills) {
+      if (!isPlainRecord(skill) || Object.keys(skill).sort().join(',') !== 'body,id,sha256,version'
+        || (skill.id !== 'store-greeting' && skill.id !== 'store-sales-guide') || ids.has(skill.id)
+        || !validStoreVersion(skill.version) || typeof skill.sha256 !== 'string' || !SNAPSHOT_HASH_PATTERN.test(skill.sha256)
+        || typeof skill.body !== 'string' || !skill.body.startsWith('---') || Buffer.byteLength(skill.body, 'utf8') > 64 * 1024
+        || createHash('sha256').update(skill.body, 'utf8').digest('hex') !== skill.sha256) return { ok: false, error: '快照店铺岗位正文无效' };
+      ids.add(skill.id);
+    }
   }
   if (parsed.sessionId !== sessionId) return { ok: false, error: '快照归属会话不一致' };
   const revision = parsed.revision;
@@ -1349,9 +1368,7 @@ export async function restoreManagedSnapshot(sessionId: string, loader?: unknown
   if (snapshot.storeBinding) {
     const current = await storeChannel.binding();
     const expected = snapshot.storeBinding;
-    if (current.status !== 'bound' || current.endpointId !== expected.endpointId || current.storeId !== expected.storeId
-      || current.bindingId !== expected.bindingId || current.bindingRevision !== expected.bindingRevision
-      || current.skillBundleVersion !== expected.skillBundleVersion) return { kind: 'invalid', error: '店铺绑定不可用或已变化' };
+    if (!sameStoreBinding(expected, current)) return { kind: 'invalid', error: '店铺绑定不可用或已变化' };
   }
   const issues = [...snapshot.issues];
   if (snapshot.effectiveCwd && snapshot.cwdBinding) {
@@ -1455,12 +1472,12 @@ export function registerObservationSession(sessionId: string): void {
 // ── 模型工具：Skill 加载 ──────────────────────────────
 
 export type SkillLoadResult =
-  | { status: 'loaded'; name: string; body: string; contentHash: string; /** 同 turn 重复：明确不重复注入正文（内部有界标记，对外状态仍是 loaded） */ repeated?: true }
+  | { status: 'loaded'; name: string; body: string; contentHash: string; /** 同 turn 重复：明确不重复注入正文（内部有界标记，对外状态仍是 loaded） */ repeated?: true; commit?: () => void }
   | { status: 'limit_exceeded'; detail: string }
   | { status: 'unavailable'; detail: string }
   | { status: 'denied'; detail: string };
 
-export function loadSkill(sessionId: string, name: unknown, frozenSkills?: readonly SessionSnapshotSkill[]): SkillLoadResult {
+export function loadSkill(sessionId: string, name: unknown, frozenSkills?: readonly SessionSnapshotSkill[], deferPublication = false): SkillLoadResult {
   const snapshot = snapshotForSession(sessionId);
   if (!snapshot) return { status: 'unavailable', detail: '这个会话没有启用的直播会话设置。' };
   const observed = observationFor(sessionId);
@@ -1483,14 +1500,17 @@ export function loadSkill(sessionId: string, name: unknown, frozenSkills?: reado
   budget.skillCalls += 1;
   if (!alreadyEmittedThisTurn) {
     budget.skillBodyBytes += bodyBytes;
-    budget.turnEmittedSkills.add(name);
   }
-  // 历史加载状态只供 owner 视图（loadedAt/hash），不参与本 turn 计量
-  observed.skills.set(name, { status: 'loaded', loadedAt: Date.now(), hash: skill.contentHash });
+  // 受管门店正文要等最终授权后才记为已输出；调用次数与字节预算仍在准备时占用。
+  const commit = () => {
+    if (!alreadyEmittedThisTurn) budget.turnEmittedSkills.add(name);
+    observed.skills.set(name, { status: 'loaded', loadedAt: Date.now(), hash: skill.contentHash });
+  };
+  if (!deferPublication) commit();
   if (alreadyEmittedThisTurn) {
     return { status: 'loaded', name: skill.name, body: '', contentHash: skill.contentHash, repeated: true };
   }
-  return { status: 'loaded', name: skill.name, body: skill.body, contentHash: skill.contentHash };
+  return { status: 'loaded', name: skill.name, body: skill.body, contentHash: skill.contentHash, ...(deferPublication ? { commit } : {}) };
 }
 
 // ── 模型工具：资料读取 ────────────────────────────────

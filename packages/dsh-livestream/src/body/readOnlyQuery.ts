@@ -1,6 +1,6 @@
 import { isIP } from 'node:net';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import type { QueryRequest, QueryResult, QuerySource } from '../shared/readOnlyQuery';
+import type { QueryRequest, QueryResult, QuerySource, WeatherQueryContext } from '../shared/readOnlyQuery';
 import { isSupportedWeatherLocation, parseWeatherLocation } from './weather';
 export { isSupportedWeatherLocation } from './weather';
 
@@ -204,7 +204,8 @@ export async function runReadOnlyQuery(
   credential: string,
   callerSignal: AbortSignal,
   fetchImpl: typeof fetch = fetch,
-  weatherSource?: { query(request: Extract<QueryRequest, { kind: 'weather' }>, signal: AbortSignal): Promise<QueryResult> },
+  weatherSource?: { query(request: Extract<QueryRequest, { kind: 'weather' }>, signal: AbortSignal, context?: WeatherQueryContext): Promise<QueryResult> },
+  weatherContext?: WeatherQueryContext,
 ): Promise<QueryResult> {
   const initial: QueryResult = { kind: request.kind, status: 'failed', evidenceText: '', sources: [] };
   if (callerSignal.aborted) return { ...initial, status: 'cancelled' };
@@ -220,7 +221,7 @@ export async function runReadOnlyQuery(
       searchActive = false;
       return { ...initial, status: 'unavailable' };
     }
-    const work = Promise.resolve().then(() => weatherSource.query(request, signal)).finally(() => { searchActive = false; });
+    const work = Promise.resolve().then(() => weatherSource.query(request, signal, weatherContext)).finally(() => { searchActive = false; });
     let removeAbort = () => {};
     const aborted = new Promise<QueryResult>((resolve) => {
       const finish = () => resolve({ ...initial, status: callerSignal.aborted ? 'cancelled' : 'timeout' });

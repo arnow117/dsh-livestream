@@ -663,9 +663,10 @@ test('直播台本机音视频与本地试播卡：主题旁可达、原因与�
         && media.compareDocumentPosition(trial) & Node.DOCUMENT_POSITION_FOLLOWING ? 'ordered' : 'wrong-order';
     });
     expect(order).toBe('ordered');
-    // 未打开可控窗口：唯一打开入口在预览旁「打开舞台」（dl-obs 行内），设备卡只显示原因不重复按钮；
+    // 未打开可控窗口：唯一打开入口在预览旁，设备卡提供聚焦跳转；
     // 试播卡说明 OBS 窗口合成差异
     await screen.getByRole('button', '打开舞台').waitFor({ timeout: 5000 });
+    await screen.getByRole('button', '前往打开舞台').waitFor({ timeout: 5000 });
     await screen.getByText(/点直播台预览旁的「打开舞台」/).first().waitFor({ timeout: 5000 });
     await screen.getByText(/实际窗口游戏由 OBS 捕获游戏窗口并合成/).waitFor({ timeout: 5000 });
     // 单入口：本机音视频/本地试播两张卡内不再有打开按钮（打开舞台/回到舞台只在预览旁）

@@ -168,7 +168,7 @@ test(`rehearsal journey (${platform}/${mode}) keeps prompts, tools and outbound 
   const enableSwitch = mode !== 'off';
   await setupConsole({ app, screen, root, enableSwitch });
   const before = await read(root);
-  expect(before.prompts.some((prompt: string) => prompt.includes(platform === 'douyin' ? '抖音只读接入 / 本地舞台' : '本机彩排'))).toBe(true);
+  expect(before.prompts.some((prompt: string) => prompt.includes('本机彩排') && prompt.includes('没有真实平台房间'))).toBe(true);
   const stage = await openStage({ app, browser, root });
 
   await simulate(root, KEYWORD);

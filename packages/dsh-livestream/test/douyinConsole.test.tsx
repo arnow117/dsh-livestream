@@ -21,6 +21,7 @@ describe('console platform settings with real handlers', () => {
   let holdNextQuery = false;
   let queryHeld: (() => void) | undefined;
   let releaseQuery: (() => void) | undefined;
+  let overrideHeldStatus = false;
   let roomQueries = 0;
   let roomQueriesInFlight = 0;
   let maxRoomQueriesInFlight = 0;
@@ -59,9 +60,16 @@ describe('console platform settings with real handlers', () => {
         maxRoomQueriesInFlight = Math.max(maxRoomQueriesInFlight, roomQueriesInFlight);
       }
       try {
-        const response = await route(new Request(url, init));
+        let response = await route(new Request(url, init));
         if (isRoomQuery && holdNextQuery) {
           holdNextQuery = false;
+          if (overrideHeldStatus) {
+            overrideHeldStatus = false;
+            const body = await response.json();
+            body.roomControl.bridge = 'offline';
+            body.roomControl.collector = 'unknown';
+            response = Response.json(body);
+          }
           await new Promise<void>((resolve) => { releaseQuery = resolve; queryHeld?.(); });
         }
         return response;
@@ -117,24 +125,50 @@ describe('console platform settings with real handlers', () => {
     await act(async () => statusListener({ data: JSON.stringify(show) }));
   });
 
-  it('saves a validated target, preserves a failed draft and limits Douyin controls', async () => {
-    await change('live-platform', 'douyin');
-    expect(element.textContent).toContain('抖音房间号或完整直播间地址');
+  it('keeps simulated and platform events with the same id as distinct feed items', async () => {
+    await act(async () => eventSource.onmessage?.({ data: JSON.stringify({ type: 'reload', scope: 'target' }) }));
+    const send = async (origin: string | undefined, text: string) => act(async () => eventSource.onmessage?.({ data: JSON.stringify({
+      type: 'live', event: { kind: 'chat', id: 'same-id', platform: 'douyin', origin, user: { id: text, name: text }, text },
+    }) }));
+    await send('simulated', '模拟内容');
+    await send(undefined, '真实内容');
+    expect(element.textContent).toContain('模拟内容');
+    expect(element.textContent).toContain('真实内容');
+  });
+
+  it('saves each source without switching targets or overwriting the other draft', async () => {
+    await vi.waitFor(() => expect(field('live-bilibili-source')?.disabled).toBe(false));
+    await change('live-bilibili-source', '42');
+    await click('保存B 站来源');
+    await vi.waitFor(() => expect(runtime.settings.roomId).toBe(42));
+    expect(element.textContent).toContain('已保存：B 站 42');
+    await change('live-bilibili-source', '55');
+    await change('live-douyin-source', '12345678901234567');
+    await click('保存抖音来源');
+    await vi.waitFor(() => expect(runtime.settings.douyinRoomId).toBe('12345678901234567'));
     expect(runtime.settings.livePlatform).toBe('bilibili');
-    await change('live-room', 'https://v.douyin.com/invalid');
-    await click('保存');
+    expect(field('live-bilibili-source').value).toBe('55');
+    expect(element.textContent).toContain('已保存：B 站 42');
+  });
+
+  it('validates sources, switches to a saved target and limits Douyin controls', async () => {
+    await change('live-douyin-source', 'https://v.douyin.com/invalid');
+    await click('保存抖音来源');
     expect(element.textContent).toContain('请输入抖音数字房间号');
-    expect(field('live-room').value).toBe('https://v.douyin.com/invalid');
-    await change('live-room', 'https://live.douyin.com/12345678901234567');
-    await click('保存');
-    expect(runtime.settings.douyinRoomId).toBe('12345678901234567');
-    expect(runtime.settings.livePlatform).toBe('douyin');
+    expect(field('live-douyin-source').value).toBe('https://v.douyin.com/invalid');
+    await change('live-douyin-source', 'https://live.douyin.com/12345678901234567');
+    await click('保存抖音来源');
+    await vi.waitFor(() => expect(field('live-douyin-source').value).toBe('12345678901234567'));
+    expect(runtime.settings.livePlatform).toBe('bilibili');
+    await click('切换目标到抖音');
+    await vi.waitFor(() => expect(runtime.settings.livePlatform).toBe('douyin'));
     expect(element.textContent).toContain('连接状态：没连接');
     expect(element.textContent).not.toContain('推流到 B 站');
-    await change('live-platform', 'bilibili');
+    await click('切换目标到B 站');
+    await vi.waitFor(() => expect(runtime.settings.livePlatform).toBe('bilibili'));
     expect(element.textContent).toContain('本地彩排模式不能连接 B 站直播间');
-    expect(runtime.settings.livePlatform).toBe('douyin');
-    await change('live-platform', 'douyin');
+    await click('切换目标到抖音');
+    await vi.waitFor(() => expect(runtime.settings.livePlatform).toBe('douyin'));
     await click('运营后台');
     await click('舞台与互动');
     expect(element.textContent).toContain('礼物金额未知时仍按节奏安排感谢');
@@ -181,13 +215,13 @@ describe('console platform settings with real handlers', () => {
     const held = new Promise<void>((resolve) => { queryHeld = resolve; });
     holdNextQuery = true;
     await act(async () => { await held; });
-    await change('live-room', '222');
-    await click('保存');
+    await change('live-douyin-source', '222');
+    await click('保存抖音来源');
     expect(runtime.settings.douyinRoomId).toBe('222');
     await act(async () => { releaseQuery?.(); });
     expect(element.textContent).toContain('已保存：抖音 222');
 
-    await change('live-room', '333');
+    await change('live-douyin-source', '333');
     expect(element.textContent).toContain('确认停止抖音 222 的采集');
     const settingsRoute = routes.get('/api/dsh-livestream/settings')!;
     const external = await settingsRoute(new Request('http://localhost/', {
@@ -195,15 +229,13 @@ describe('console platform settings with real handlers', () => {
       body: JSON.stringify({ livePlatform: 'bilibili', roomId: 42 }),
     }));
     expect(external.status).toBe(200);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1_200)); });
-    expect(element.textContent).toContain('已保存：B 站 42');
+    await vi.waitFor(() => expect(element.textContent).toContain('已保存：B 站 42'), { timeout: 4_000 });
     await click('模拟观众');
     await click('小花花 ×5');
     expect(runtime.show.hub.recentEvents().at(-1)).toMatchObject({
       platform: 'bilibili', giftName: '小花花', count: 5, valueYuan: 0.5,
     });
-    expect(field('live-room').value).toBe('333');
-    expect((field('live-platform') as HTMLSelectElement).value).toBe('douyin');
+    expect(field('live-douyin-source').value).toBe('333');
   });
 
   it('accepts a slow poll without overlapping requests and stops polling after unmount', async () => {
@@ -213,9 +245,10 @@ describe('console platform settings with real handlers', () => {
       body: JSON.stringify({ livePlatform: 'douyin', douyinRoomId: '444' }),
     }));
     expect(external.status).toBe(200);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1_200)); });
-    expect(element.textContent).toContain('已保存：抖音 444');
+    await vi.waitFor(() => expect(element.textContent).toContain('已保存：抖音 444'), { timeout: 4_000 });
+    await vi.waitFor(() => expect(element.textContent).toContain('采集服务：可用；房间状态：未接入'));
     const held = new Promise<void>((resolve) => { queryHeld = resolve; });
+    overrideHeldStatus = true;
     holdNextQuery = true;
     await act(async () => { await held; });
     const started = roomQueries;
@@ -223,7 +256,7 @@ describe('console platform settings with real handlers', () => {
     expect(roomQueries).toBe(started);
     expect(maxRoomQueriesInFlight).toBe(1);
     await act(async () => { releaseQuery?.(); });
-    expect(element.textContent).toContain('采集服务：可用；房间状态：未接入');
+    await vi.waitFor(() => expect(element.textContent).toContain('采集服务：不可用；房间状态：状态未确认'));
     await act(async () => root.unmount());
     unmounted = true;
     const atUnmount = roomQueries;

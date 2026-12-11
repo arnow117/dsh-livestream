@@ -1,5 +1,6 @@
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -87,6 +88,9 @@ describe('actual livestream preset composition', () => {
       expect(text).toContain('查询证据保留来源');
       expect(text).toContain('预报日期不明确先澄清');
       expect(text).toContain('当前天气无需预报日期');
+      const rendered = renderPrompt(prompt);
+      expect(rendered).toContain('天气问题不要调用商品或门店工具');
+      expect(rendered).not.toContain('本场天气查询开关已关闭');
       const publicSchema = JSON.stringify(schemas.find((tool) => tool.name === 'public_search'));
       expect(publicSchema).toContain('原文');
       expect(publicSchema).toContain('70');
@@ -100,6 +104,8 @@ describe('actual livestream preset composition', () => {
       expect(disabledTools).not.toContain('weather_lookup');
       expect(disabledTools).not.toContain('public_search');
       disabled.dispose();
+      const disabledPrompt = await ctx.systemPrompt.assemble(assembleContextFor(agent));
+      expect(renderPrompt(disabledPrompt)).toContain('本场天气查询开关已关闭');
     } finally {
       runtime?.show.dispose();
       await ctx.fiber.dispose();
@@ -633,7 +639,11 @@ describe('actual livestream preset composition', () => {
     const { createManagedSession } = await import('../src/dsh/sessionContextSessions');
     const binding = { status: 'bound' as const, endpointId: 'live-a', channel: 'live' as const, storeId: 'store-a', bindingId: 'binding-a', bindingRevision: 1, skillBundleVersion: '1.0.0' as const };
     const checkBinding = vi.spyOn(runtime.storeChannel, 'binding').mockResolvedValue(binding);
-    const checkSkills = vi.spyOn(runtime.storeChannel, 'skills').mockResolvedValue([]);
+    const skills = ['store-greeting', 'store-sales-guide'].map((id) => {
+      const body = `---\n# ${id}\n`;
+      return { id, version: '1.0.0', body, sha256: createHash('sha256').update(body).digest('hex') };
+    });
+    const checkSkills = vi.spyOn(runtime.storeChannel, 'skills').mockResolvedValue(skills);
     const workspace = realpathSync(process.env.DSH_HOME!);
     const agents = new Map<string, any>();
     try {

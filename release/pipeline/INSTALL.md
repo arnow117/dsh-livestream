@@ -6,8 +6,7 @@
 
 ## 0. 下载并验哈希
 
-从本仓库的 GitHub Pre-release（tag `alpha-20261129-r2`）下载 `<releaseId>.tar.gz` 与
-`SHA256SUMS`：
+在 [GitHub Releases](https://github.com/arnow117/dsh-livestream/releases) 选择所需的 Alpha 版本，将该版本的安装归档、`release.json`、`RELEASE-NOTES.md` 和 `SHA256SUMS` 下载到同一目录。
 
 ```sh
 shasum -a 256 -c SHA256SUMS        # 或单独核对发布说明里的 archiveSha256
@@ -60,12 +59,48 @@ node "$release_dir/install.mjs" --harness-root "$HARNESS_ROOT" --profile web \
 | `宿主依赖树里有多个 <名>（<范围>）的不同实例` | 有两份不同实例同时落在声明范围内，无法确定宿主用的是哪一份 |
 | `宿主依赖挂载点已有非本安装器创建的内容` | 挂载点上有人放的内容；安装器不删除，请人工核对 |
 
+### profile 插件入口（声明、实际链接与恢复）
+
+profile 用 `link:` 依赖登记插件，声明的稳定入口是 `workbench/current/plugin`；
+安装器同时核对声明和磁盘上的实际链接：
+
+正常添加方式是 `dsh plugin --profile <profile> add link:<Harness根>/workbench/current/plugin`；
+依赖声明保留这个稳定路径。实际链接应解析到同一入口；安装器恢复入口时使用相对文本 `../../../../workbench/current/plugin`。
+
+| 声明 | 磁盘实际链接 | 处理 |
+|---|---|---|
+| 稳定入口 `workbench/current/plugin` | 同一入口 | 通过，不改 |
+| 稳定入口 | 当前受管版本 `workbench/versions/<安装身份>/plugin` | 受管版本身份核对通过后**恢复成稳定入口** |
+| 稳定入口 | 旧版本 / 未知路径 / 工作台外路径 | 拒绝：`profile 实际插件链接归属不匹配`，保留原配置 |
+| 旧格式 `workbench/plugin` | 同一入口 | 按旧格式契约处理，行为不变 |
+
+第二行是已观察到的历史 profile 形态：实际链接固化为当时的版本路径，
+链接不再跟着 `current` 走，升级换链之后 profile 仍加载旧版本。恢复用安装器自己的
+原子换链（临时链接 + rename），写出的相对文本指向依赖声明的稳定入口
+（`../../../../workbench/current/plugin`），
+之后的换链由 profile 跟着走。恢复在安装锁与工作台台账未决检查及当前版本完整校验之后、换链之前发生；
+若后续步骤失败，入口可能已恢复但版本尚未切换，可在排除失败原因后重试。入口已经稳定时不会再次改写该链接。
+
+装完核对：
+
+```sh
+readlink "<Harness根>/.dsh/profiles/<profile>/node_modules/dsh-livestream"
+# 由安装器恢复的入口应为 ../../../../workbench/current/plugin；已有稳定入口也可能使用绝对路径
+readlink "<Harness根>/workbench/current"
+# 应为 versions/<当前安装身份>
+```
+
+### 安装器与归档的关系
+
+安装器随归档分发并受内容清单校验。安装前核对归档 SHA-256 和安装身份；
+版本切换后按上面的命令读回 profile 与 current。出现失败时按 [ROLLBACK.md](ROLLBACK.md) 恢复。
+
 ## 2. 前提
 
 | 项 | 要求 |
 |---|---|
 | macOS arm64 (Apple Silicon) | 引擎为 Metal 构建 |
-| Node ≥ 20 | 运行安装器与宿主 |
+| Node ≥ 22 | 运行安装器与宿主 |
 | ffmpeg/ffprobe | `/opt/homebrew/bin/`，或 `DSH_WORKBENCH_FFMPEG`/`DSH_WORKBENCH_FFPROBE` 覆盖 |
 | 无缓存时网络 | dl.google.com（Chrome 157.0.8103.79）+ huggingface.co（voxcpm2-q8 模型，约 2.8 GB） |
 

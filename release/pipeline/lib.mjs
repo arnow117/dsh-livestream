@@ -154,6 +154,7 @@ export function validateReleaseRecord(record) {
     'sourceCommit', 'archiveSha256', 'installIdentity'];
   const missing = required.filter((field) => record[field] === undefined);
   if (missing.length) throw new Error(`发布记录缺少字段：${missing.join(', ')}`);
+  if (record.variant !== undefined && record.variant !== 'public') throw new Error('内部变体不能登记到公开台账');
   if (record.schemaVersion !== 1) throw new Error('发布记录 schemaVersion 不是 1');
   if (!/^[\w.-]+$/.test(record.releaseId)) throw new Error('releaseId 只允许字母数字点横线下划线');
   if (!CHANNELS.includes(record.channel)) throw new Error(`channel 必须是 ${CHANNELS.join(' 或 ')}`);

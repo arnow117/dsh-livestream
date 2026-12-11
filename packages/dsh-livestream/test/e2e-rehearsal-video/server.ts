@@ -325,8 +325,7 @@ for (const method of ACCOUNT_WRITE_METHODS) {
 const broadcastTarget = runtime.broadcast as unknown as Record<string, unknown>;
 if (typeof broadcastTarget.start !== 'function') throw new Error('missing broadcast boundary');
 broadcastTarget.start = () => { evidence.streamPushes += 1; throw new Error('fixture: unexpected stream push'); };
-const toGameLine = runtime.show.toGameLine.bind(runtime.show);
-runtime.show.toGameLine = (text: string, who?: string) => { evidence.gameSideCalls += 1; return toGameLine(text, who); };
+if ('toGameLine' in runtime.show) throw new Error('unexpected built-in game player');
 (runtime.show as any).hooks.synthesize = async () => null;
 
 const disposers: Array<() => void | Promise<void>> = [];

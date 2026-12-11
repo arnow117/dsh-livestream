@@ -15,7 +15,9 @@ if (!root || !packageRoot || !headless || !['source', 'built'].includes(kind ?? 
 if (realpathSync(headless) !== headless || !statSync(headless).isFile() || createHash('sha256').update(readFileSync(headless)).digest('hex') !== browserDigest) {
   throw new Error('fixed task-owned browser mismatch');
 }
-const runOutput = `.registration-e2e-${runId}`;
+const runOutput = process.env.DSH_PRIVATE_TRIAL_E2E === '1'
+  ? join(root, 'output', `registration-e2e-${runId}`)
+  : `.registration-e2e-${runId}`;
 const processes = new Map<string, ChildProcess>();
 const browser = {
   name: 'task-owned-headless-shell-157', scope: 'worker' as const,

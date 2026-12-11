@@ -69,3 +69,27 @@ it('preserves an unowned existing installation before preparing resources', asyn
     expect(existsSync(join(root, 'cache'))).toBe(false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+it('blocks install and rollback when a different operation remains unresolved after a voice group edit', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'workbench-journal-preflight-'));
+  try {
+    const candidate = join(root, 'candidate'); const target = join(root, 'target');
+    mkdirSync(candidate); mkdirSync(join(target, '.dsh', 'dsh-livestream'), { recursive: true });
+    copyFileSync(resolve('release/workbench/install.mjs'), join(candidate, 'install.mjs'));
+    writeFileSync(join(candidate, 'assets.json'), '{}');
+    const files = Object.fromEntries(['assets.json', 'install.mjs'].map(name => [name, digest(readFileSync(join(candidate, name)))]));
+    writeFileSync(join(candidate, 'contents-manifest.json'), JSON.stringify({ schemaVersion: 1, files }));
+    const { editVoiceGroup } = await import('../src/dsh/workbenchReconcileEdit');
+    const op = 'a'.repeat(24); const installationId = 'b'.repeat(64);
+    const start = { schemaVersion: 1, opId: op, kind: 'service-start', instanceId: 'c'.repeat(24), resourceId: 'http://127.0.0.1:1234', state: 'running', startedAt: 100, settledAt: null, detail: null, serviceId: 'voice', installationId };
+    const other = { schemaVersion: 1, opId: 'other', kind: 'voice-job', instanceId: null, resourceId: null, state: 'unknown', startedAt: 100, settledAt: null, detail: null };
+    const journal = join(target, '.dsh', 'dsh-livestream', 'workbench-journal.json');
+    const edited = editVoiceGroup(Buffer.from(JSON.stringify({ schemaVersion: 1, records: [start, other] })), op, installationId, 200, 'fixture');
+    writeFileSync(journal, edited, { mode: 0o600 });
+    for (const args of [['--cache-dir', join(root, 'cache')], ['--rollback']]) {
+      await expect(run(process.execPath, [join(candidate, 'install.mjs'), '--harness-root', target, ...args])).rejects.toThrow('工作台有未决原操作');
+      expect(readFileSync(journal)).toEqual(edited);
+      expect(existsSync(join(target, 'workbench'))).toBe(false);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

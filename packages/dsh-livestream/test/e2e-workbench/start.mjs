@@ -1,7 +1,7 @@
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
 import { readFile, realpath } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { Context } from '@deepseek-ai/cordis';
@@ -20,14 +20,31 @@ const packageRoot = resolve(process.env.DSH_WORKBENCH_PACKAGE);
 const harness = resolve(process.env.DSH_WORKBENCH_HARNESS);
 const port = Number(process.argv[2]);
 if (!Number.isInteger(port) || port < 1 || [3080, 3081, 7390, 8757].includes(port)) throw new Error('invalid fixture port');
-if (await realpath(packageRoot) !== await realpath(join(harness, 'workbench', 'current', 'plugin'))) throw new Error('candidate and task-owned Harness do not match');
+// FEAT-023：本机彩排旅程要的是「零平台零房间配置」，因此这一档不要求抖音房间，
+// 也不开 DSH_LIVESTREAM_LOCAL_REHEARSAL——彩排由会话级的开始意图进入。
+const rehearsalSession = process.env.DSH_E2E_REHEARSAL_SESSION === '1';
+const installedPlugin = await realpath(join(harness, 'workbench', 'current', 'plugin')).catch((error) => {
+  if (rehearsalSession && error.code === 'ENOENT') return null;
+  throw error;
+});
+const actualPackage = await realpath(packageRoot);
+if (installedPlugin === null) {
+  const taskRoot = await realpath(root);
+  if (![actualPackage, await realpath(harness)].every((dir) => dir.startsWith(taskRoot + sep))) {
+    throw new Error('uninstalled rehearsal fixture must use the task-owned package and data');
+  }
+} else if (actualPackage !== installedPlugin) {
+  throw new Error('candidate and task-owned Harness do not match');
+}
 const home = join(harness, '.dsh');
 const settings = JSON.parse(await readFile(join(home, 'dsh-livestream', 'settings.json'), 'utf8'));
-if (settings.stagePort !== 0 || settings.livePlatform !== 'douyin') throw new Error('isolated Douyin settings with stagePort 0 required');
+if (settings.stagePort !== 0 || (!rehearsalSession && settings.livePlatform !== 'douyin')) {
+  throw new Error(rehearsalSession ? 'isolated rehearsal settings with stagePort 0 required' : 'isolated Douyin settings with stagePort 0 required');
+}
 process.env.DSH_HOME = home;
 process.env.DSH_LIVESTREAM_PACKAGE_DIR = packageRoot;
-process.env.DSH_LIVESTREAM_LOCAL_REHEARSAL = '1';
-process.env.DSH_LIVESTREAM_TTS_BACKEND = 'yovoice';
+process.env.DSH_LIVESTREAM_LOCAL_REHEARSAL = rehearsalSession ? '' : '1';
+process.env.DSH_LIVESTREAM_TTS_BACKEND = rehearsalSession ? 'macos' : 'yovoice';
 process.env.DSH_WORKBENCH_FIXTURE_MODEL_KEY = 'synthetic';
 let room = '';
 const bridge = createServer(async (req, res) => {
@@ -51,7 +68,33 @@ sockets.on('connection', (socket) => {
 await new Promise((resolve) => bridge.listen(0, '127.0.0.1', resolve));
 const bridgeAddress = bridge.address();
 if (!bridgeAddress || typeof bridgeAddress === 'string' || [3080, 3081, 7390, 8757].includes(bridgeAddress.port)) throw new Error('invalid synthetic bridge');
-const model = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n'); });
+if (installedPlugin === null) process.env.DSH_LIVESTREAM_DOUYIN_BRIDGE_URL = `http://127.0.0.1:${bridgeAddress.port}`;
+// FEAT-023：彩排旅程要一个真实的主播回合，因此这一档的模型按 anthropic-messages
+// 回一段固定口播（模型本身仍是替身：它只证明回合链路，不证明真实模型的内容）。
+const model = createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (!rehearsalSession) { res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n'); return; }
+  // 回话跟着这一轮的原文走：模拟观众问容量就答容量，开场就自我介绍——
+  // 舞台上的字幕因此能证明是同一场里的那一句，而不是碰巧出现过的开场白。
+  const chunks = [];
+  req.on('data', (chunk) => chunks.push(chunk));
+  req.on('end', () => {
+    const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+    const text = JSON.stringify(body.messages ?? []);
+    const REHEARSAL_REPLY = text.includes('蓝杯容量多少')
+      ? '蓝杯是三百毫升的，容量够一杯水。'
+      : '大家好，我是大肥鱼，今天也在直播。';
+    const frames = [
+      { type: 'message_start', message: { id: 'msg_fixture', type: 'message', role: 'assistant', model: 'fixture-model', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 20, output_tokens: 1 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: REHEARSAL_REPLY } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 8 } },
+      { type: 'message_stop' },
+    ];
+    res.end(frames.map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(''));
+  });
+});
 await new Promise((resolve) => model.listen(0, '127.0.0.1', resolve));
 const modelAddress = model.address();
 if (!modelAddress || typeof modelAddress === 'string' || [3080, 3081, 7390, 8757].includes(modelAddress.port)) throw new Error('invalid synthetic model');
@@ -201,7 +244,11 @@ async function close() {
       const response = await stop(new Request(`http://127.0.0.1:${port}/api/dsh-livestream/workbench`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'stop-show' }) }));
       const body = await response.json();
       const services = Object.values(body.workbench?.services ?? {});
-      if (!response.ok || services.length !== 2 || services.some((service) => service.state !== 'stopped') || body.workbench?.operations?.length) throw new Error('fixture original operations not confirmed stopped');
+      const installedServicesStopped = services.length === 2 && services.every((service) => service.state === 'stopped');
+      if (!response.ok || body.servicesStopped !== true || body.workbench?.operations?.length
+        || ((installedPlugin !== null || runtime.workbench.installed) && !installedServicesStopped)) {
+        throw new Error('fixture original operations not confirmed stopped');
+      }
     } catch (error) { failure = error; }
     for (const dispose of disposers.reverse()) {
       try { await dispose(); } catch (error) { failure ??= error; }

@@ -8,22 +8,50 @@
 import { build } from 'esbuild';
 import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { builtinModules } from 'node:module';
 import {
   lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { removePreviousOutput } from './build-output.mjs';
+import { assertHostImportsDeclared, assertLiteralDynamicSpecifiers } from './build-host-imports.mjs';
 import { rewriteSourceMaps } from './build-sourcemap.mjs';
+import { validatePolicy, validatePublicPolicy } from './release/workbench/registration-variant.mjs';
 
-const webOnly = process.argv.includes('--client');
+const args = process.argv.slice(2);
+const webOnly = args.length === 1 && args[0] === '--client';
+const privateTrial = args.length === 2 && args[0] === '--private-trial-policy-file' && Boolean(args[1]);
+if (args.length && !webOnly && !privateTrial) throw new Error('invalid build arguments');
 const outDir = process.env.DSH_LIVESTREAM_BUILD_OUT ?? 'lib';
 
 const outputRoot = path.resolve(outDir);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const policySource = path.resolve('src/publicChat/httpHelper/registration_policy.json');
+const publicPolicy = await readFile(policySource);
+validatePublicPolicy(publicPolicy); // Before any output is removed or written.
+let policyBytes = publicPolicy;
+if (privateTrial) {
+  if (!path.isAbsolute(args[1]) || path.resolve(args[1]) !== args[1] || await realpath(args[1]) !== args[1]) throw new Error('invalid policy path');
+  if (!process.env.DSH_LIVESTREAM_BUILD_OUT || !path.isAbsolute(outDir) || path.resolve(outDir) !== outDir || await realpath(path.dirname(outDir)) !== path.dirname(outDir)) throw new Error('private build requires new absolute output');
+  const parent = await lstat(path.dirname(outDir));
+  if (!parent.isDirectory() || parent.uid !== process.getuid() || (parent.mode & 0o077) !== 0) throw new Error('private output parent is not protected');
+  try { await lstat(outDir); throw new Error('private output already exists'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  policyBytes = await readPublicChatAsset(args[1]);
+  validatePolicy(policyBytes, true);
+} else if (webOnly) {
+  try { await lstat(path.join(outputRoot, 'private-trial')); throw new Error('cannot rebuild a private lib with --client'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+const policyPlugin = {
+  name: 'registration-policy',
+  setup(builder) {
+    builder.onLoad({ filter: /registration_policy\.json$/ }, async (args) => {
+      if (args.path !== policySource) return;
+      return { contents: policyBytes, loader: 'json' };
+    });
+  },
+};
 
-// Fixed v2 store host closure.
+// Fixed v2 host closure.
 // Copy as a unit: instance-coordination resolves its validation worker relative
 // to import.meta.url, and the worker in turn imports the validation module.
 const storeHostFiles = {
@@ -78,7 +106,7 @@ async function verifyPublicChatClosure(assets) {
   const graph = await build({
     entryPoints: ['src/publicChat/dyhub/sender_entry.mjs'],
     bundle: true, write: false, metafile: true, platform: 'node', format: 'esm',
-    target: 'node20', packages: 'external', logLevel: 'silent',
+    target: 'node20', packages: 'external', logLevel: 'silent', plugins: [policyPlugin],
   });
   const sourceRoot = path.resolve('src/publicChat');
   const actual = Object.keys(graph.metafile.inputs).map((name) => {
@@ -137,51 +165,6 @@ async function installPublicChatAssets(metafile, assets) {
   }
 }
 
-/**
- * 宿主端产物里不得留下没声明的宿主包。
- *
- * 正式安装是复制安装：安装件落到版本目录后没有包管理器补依赖，
- * 产物里写着的宿主包在安装件里解析不到——预设挂着的 agent 入口就起不来，
- * 宿主把预设标成 broken，原生会话创建随之失败。宿主提供的包必须写进
- * peerDependencies，由安装器按包管理器的做法把宿主正在用的那份挂回安装件。
- *
- * 检查范围（如实）：
- * - 只看宿主端产物的 .js 里的静态 import 说明符（`import ... from` 与
- *   动态 `import(...)`）；控制台与舞台页是浏览器产物（React 由宿主外壳
- *   提供），不在范围内。
- * - 只查“有没有声明”，不查宿主是否真的提供、声明范围是否被满足：
- *   那两件事由安装器在目标宿主上判定（见 release/workbench/install.mjs）。
- * - 逐字拷贝的固定发件入口（lib/chunks/dyhub/sender_entry.mjs，.mjs）
- *   不在本检查范围内，它依赖的第三方包也不随安装件分发。
- */
-async function assertHostImportsDeclared(outDir) {
-  const manifest = JSON.parse(await readFile(path.join(process.cwd(), 'package.json'), 'utf8'));
-  const declared = new Set(Object.keys(manifest.peerDependencies ?? {}));
-  const browserEntries = new Set(['client.js', 'stage.js']);
-  const specifiers = new Set();
-  const walk = async (dir) => {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(full); continue; }
-      if (!entry.isFile() || !entry.name.endsWith('.js')) continue;
-      if (browserEntries.has(entry.name)) continue;
-      const source = await readFile(full, 'utf8');
-      for (const match of source.matchAll(/(?:^|[\s;])import\s[^'"]*from\s*['"]([^'"]+)['"]/g)) specifiers.add(match[1]);
-      for (const match of source.matchAll(/(?:^|[\s;(])import\s*['"]([^'"]+)['"]/g)) specifiers.add(match[1]);
-    }
-  };
-  await walk(path.resolve(outDir));
-  const packageOf = (specifier) => specifier.startsWith('@') ? specifier.split('/').slice(0, 2).join('/') : specifier.split('/')[0];
-  const builtins = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`)]);
-  const missing = [...specifiers]
-    .filter((specifier) => !specifier.startsWith('.') && !builtins.has(specifier))
-    .map((specifier) => packageOf(specifier))
-    .filter((name) => !declared.has(name));
-  if (missing.length) {
-    throw new Error(`宿主端产物引用了未声明的宿主包：${[...new Set(missing)].join('、')}；请写进 package.json 的 peerDependencies，由安装器挂回安装件`);
-  }
-}
-
 let publicChatAssets;
 if (!webOnly) {  // Validate the complete input before touching an existing output.
   const storeHostAssets = new Map();
@@ -203,6 +186,7 @@ if (!webOnly) {  // Validate the complete input before touching an existing outp
   }
   const hostBuild = await build({
     entryPoints: { index: 'src/dsh/index.ts', agent: 'src/dsh/agent.ts' },
+    plugins: [policyPlugin],
     metafile: true,
     outdir: outDir,
     splitting: true,
@@ -212,17 +196,23 @@ if (!webOnly) {  // Validate the complete input before touching an existing outp
     format: 'esm',
     target: 'node22',
     sourcemap: true,
+    // esbuild's source-section comments can include the build machine's path.
+    // Generate compact whitespace and matching source maps without those comments.
+    minifyWhitespace: true,
     // ws 的可选原生加速包：没有就用纯 JS。
     external: ['@deepseek-ai/*', 'bufferutil', 'utf-8-validate'],
     banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
   });
+  if (privateTrial) publicChatAssets.set('httpHelper/registration_policy.json', policyBytes);
   await installPublicChatAssets(hostBuild.metafile, publicChatAssets);
   // esbuild 的 source map 里的 sources 是相对 map 所在目录的路径；隔离构建把产物写到
   // 源码树之外时，这条路径会跳出构建目录再折回构建机的绝对目录。这里按插件包根
   // 重算成可分发标识（src/... 与 node_modules/...），产物里不再带构建机路径。
   await rewriteSourceMaps({ outDir, packageRoot: path.dirname(fileURLToPath(import.meta.url)) });
-  await assertHostImportsDeclared(outDir);
+  await assertHostImportsDeclared(outDir, JSON.parse(await readFile(path.join(process.cwd(), 'package.json'), 'utf8')));
+  await assertLiteralDynamicSpecifiers(path.join(process.cwd(), 'src'));
   await build({
+    plugins: [policyPlugin],
     entryPoints: ['src/dsh/workbenchServiceProcess.ts'],
     outfile: `${outDir}/workbench-launcher.js`, bundle: true, platform: 'node',
     format: 'esm', target: 'node22',
@@ -230,6 +220,7 @@ if (!webOnly) {  // Validate the complete input before touching an existing outp
 }
 
 await build({
+  plugins: [policyPlugin],
   entryPoints: ['src/console/client.tsx'],
   outfile: `${outDir}/client.js`,
   bundle: true,
@@ -245,6 +236,7 @@ await build({
 });
 
 await build({
+  plugins: [policyPlugin],
   entryPoints: ['src/stage/main.tsx'],
   outfile: `${outDir}/stage.js`,
   bundle: true,

@@ -8,6 +8,19 @@ import type { LiveEvent } from '../src/core/live';
 afterEach(() => vi.restoreAllMocks());
 
 describe('Douyin local scheduling time', () => {
+  it('labels real and simulated audience separately in a read-only rehearsal topic', () => {
+    const chat = (id: string, simulated: boolean) => ({
+      id, kind: 'chat' as const, platform: 'douyin' as const, ts: 1000,
+      ...(simulated ? { origin: 'simulated' as const } : {}), user: { id, name: id }, text: id,
+    });
+    const real = chat('real', false);
+    const simulated = chat('sim', true);
+    const text = topicText({ kind: 'chat', id: 'topic', priority: 1, heat: 'quiet', createdAt: 1000,
+      picks: [real, simulated].map((event) => ({ event, text: event.text, tags: [], score: 1 })) }, { rehearsal: true });
+    expect(text).toContain('（真实只读观众）real');
+    expect(text).toContain('（模拟观众）sim');
+    expect(text).toContain('不向平台发言');
+  });
   it('settles and expires future-dated upstream gifts using local reception time', () => {
     let now = 1_000_000;
     vi.spyOn(Date, 'now').mockImplementation(() => now);

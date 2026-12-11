@@ -73,6 +73,31 @@ fixture/sender 的 Playwright 与 Web engine 内部 Playwright 是两条依赖�
 
 运营资料定向检查使用 `test/operations.test.ts`；owner SDK 与原生 AgentLoop 的隔离探针分别为 `test/e2e-workbench/operations-owner-sdk.mjs` 和 `operations-agent-probe.mjs`，依赖任务自有 home、构建及固定 SDK。检查和结果需绑定同一候选。
 
+工作台安装器定向检查：`test/workbenchPackage.test.ts`（归档成员与未决台账的前置拒绝）、`test/workbenchHostPeers.test.ts`（宿主依赖准入）、`test/workbenchProfileEntry.test.ts`（profile 入口归属、错指拒绝、未决台账拒绝和重试）。后者的安装／回退正例需要设置 `DSH_TEST_SIGNED_CHROME` 为可通过安装器签名验证的 Google Chrome.app 绝对路径；未设置时该正例跳过。正例在物理临时目录预置两个合成受管版本、合成语音数据与 CLI，只读引用该浏览器，实际调用安装器完成版本切换与回退；不覆盖新版本的资源下载、准备和真实语音运行时。未决检查前预建锁文件，以比较被测目录内容、链接及修改时间；实际首次运行可能创建锁目录和锁文件。
+
 舞台设计（REQ-023）定向检查：契约与存储为 `test/stageDesign*.test.ts`（含投影框、告示替换与素材读取边界）；owner Gateway 反例为 `test/e2e-workbench/stage-design-owner-sdk.mjs`（同样依赖任务自有 home、构建与固定 SDK）；浏览器旅程用 `e2e-stage-design.config.ts`（复用工作台隔离启动器与任务自有 headless Chrome，1440 与 390 两目标）；拖动、缩放和触摸可在独立 fixture 上用 `DSH_DRAG_ORIGIN=<loopback fixture URL> DSH_TEST_HEADLESS=<Chrome 可执行路径> node test/e2e-workbench/stage-design-drag.mjs` 检查；设备启停为 `test/e2e-workbench/stage-design-media-check.mjs`（真实 Chrome `--use-fake-device-for-media-stream`，占用反例为注入并注明模拟）。这些入口均不接入真实设备、不触碰安装。
 
 本机舞台控制与本地试播（REQ-023 / T002）定向检查：`test/localStage.test.ts`（绑定、命令白名单、回执单调与失效边界）、`test/stageLocalTrial.test.ts`（随包素材路由与试播状态机）、`test/stageWindowEntry.test.tsx`（直播台预览旁唯一「打开舞台／回到舞台」入口：单窗口、连续点击去重、失败收尾、关窗重开与句柄丢失处理）、`test/e2e-workbench/stage-design-media-check.mjs`（直播台+可控舞台窗口两页面驱动设备链路，真实 Chrome 合成设备）、`test/e2e-workbench/local-stage-host.mjs`（实际 Harness Web 两窗口两 origin、owner Gateway 反例与断外网试播，依赖任务独占 harness 与 `DSH_TEST_HEADLESS`）。均不接入真实设备、不触碰共享安装。
+
+本机彩排（REQ-027 / FEAT-023-T001）定向检查：宿主层 `test/localRehearsalStart.test.ts`（零平台零房间配置下的准备→会话→开播→模拟弹幕→结束，含旧准备身份隔离）与 `test/rehearsalVideoSession.test.ts`（彩排宿主模式下视频工具组换成匿名组、开关开合的取源与播放计数）；浏览器旅程 `e2e-rehearsal-session.config.ts`（`test/e2e-workbench/rehearsal.e2e.ts`）复用工作台 fixture 的独立 Harness 形态：真实构建产物、真实舞台页、真实本机语音，`DSH_E2E_REHEARSAL_SESSION=1` 这一档不设 `DSH_LIVESTREAM_LOCAL_REHEARSAL`，彩排由会话级开始意图进入。模型是确定性替身，只证明回合链路；外部请求在进程内被回环守卫挡住。
+
+## 独立工作台旧语音只读核对
+
+在包目录用已安装的 esbuild 将入口构建到任务私有目录，不覆盖 `lib`：
+
+```sh
+node_modules/.bin/esbuild src/dsh/workbenchReconcileCli.ts --bundle --platform=node --format=esm --target=node20 \
+  '--banner:js=import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' \
+  --outfile=/absolute/task/workbench-reconcile.mjs
+node /absolute/task/workbench-reconcile.mjs check --harness-root /absolute/canonical/harness --op-id 0123456789abcdef01234567
+```
+
+只读检查不调用宿主 runtime、语音 CLI 或服务接口，也不创建锁或回执。JSON 的 `observed` 表示输入与采样可读，不表示资源已结算；匹配旧 v1 回执也不能证明全部语音资源已退出。采样由部署维护方在旧开机会话受控留存，只有它本身不能证明重启或 writer 已静默。`apply` 当前固定拒绝并返回非零：尚无可认证的维护记录来源和受管 writer 排除适配器。它不读取调用者补写的 JSON，也不进行写入。`workbenchReconcileEdit.ts`、`workbenchReconcileEvidence.ts`、`workbenchReconcileLocks.ts` 和 `workbenchReconcileTransaction.ts` 是隔离验证原语，不提供来源认证或生产授权，不能单独用于现场结算。事务原语的调用者必须在整个过程持有安装锁与语音锁并核实全部 writer 静默；这些条件尚未接入命令。
+
+
+恢复生产 apply 前，部署维护方需提供两类可追溯材料，并由实现者验证来源及完整性：
+
+1. 重启前记录：在旧系统开机会话中由部署方受控的维护流程直接执行上面的 `check`，记录原始输出、采集时间、采集主机和执行身份，保存到仅由该流程写入且可证明来源与未被修改的维护记录。已有本地 JSON 文件本身不能证明这些事实。记录应绑定机器安装摘要、规范路径、安装 ID、锁身份和原操作组；重启后再做同样的只读采样。
+2. writer 清单和停场控制：部署方提供完整 Harness/profile、服务账户、launcher 以及所有会读写安装或语音数据根的进程、启动器和监督器清单，附可验证的启动配置位置、控制身份及能持续禁止手动和自动启动的维护机制。由对应账户及管理员只读取证 launchd 域和禁用状态、相关 plist、登录项与 BTM；如部署使用 cron、其他监督器或远程运维定时器，还需提供其配置及停用状态。必须实现并验证可认证的适配器及进程/文件/端口探测，不能仅凭截图、空端口、单次 `ps` 或口头声明认定独占。
+
+以上材料并不自动授权写入。受管适配、同一安装锁和语音锁、重启比较、写入重试及现场维护窗口均完成并经过验收之前，继续使用 `check`，保留原台账。

@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import type { StoreBinding, StoreConfig } from './storeChannel';
+import { sameStoreBinding, type StoreBinding, type StoreConfig } from './storeChannel';
 import { StoreAdmissionRejected } from '../shared/storeAdmission';
 
 type Coordinator = { close(): void; ownership(name: string): () => boolean };
@@ -125,14 +125,15 @@ export class StoreSessionControl {
     const result = await this.request(`/v1/channel/sessions/${encodeURIComponent(sessionId)}/status`, 'PUT',
       { protocolVersion: 2, hostRunId: this.runId, status: 'active' });
     if (result?.sessionKey !== sessionId || result.status !== 'active') throw new Error('activation failed');
+    const current = await this.request('/v1/channel/binding', 'GET');
     this.assertOpen();
+    if (!sameStoreBinding(binding, current)) throw new Error('binding changed during activation');
     this.active.set(sessionId, binding);
   }
 
   isActive(sessionId: string, binding: StoreBinding): boolean {
     const saved = this.active.get(sessionId);
-    return (!!this.coordinator || this.light) && !this.closed && !!saved && saved.endpointId === binding.endpointId
-      && saved.storeId === binding.storeId && saved.bindingId === binding.bindingId && saved.bindingRevision === binding.bindingRevision;
+    return (!!this.coordinator || this.light) && !this.closed && !!saved && sameStoreBinding(saved, binding);
   }
 
   isLightActive(sessionId: string, binding: StoreBinding): boolean {
@@ -146,10 +147,7 @@ export class StoreSessionControl {
     this.assertOpen();
     if (this.light) {
       const actual = await this.request('/v1/channel/binding', 'GET');
-      if (!this.isLightActive(sessionId, binding) || !current() || actual?.status !== 'bound'
-        || actual.endpointId !== binding.endpointId || actual.channel !== binding.channel || actual.storeId !== binding.storeId
-        || actual.bindingId !== binding.bindingId || actual.bindingRevision !== binding.bindingRevision
-        || actual.skillBundleVersion !== binding.skillBundleVersion) throw new StoreAdmissionRejected();
+      if (!this.isLightActive(sessionId, binding) || !current() || !actual || !sameStoreBinding(binding, actual)) throw new StoreAdmissionRejected();
       await commit();
       return;
     }

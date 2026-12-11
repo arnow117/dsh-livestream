@@ -43,6 +43,7 @@ export interface VideoEnd {
 
 export interface OwnedSpeech {
   target?: 'managed-stage';
+  stopOnInvalidate?: boolean;
   identity?: ManagedSpeechIdentity;
   owner: StageOutputOwner;
   signal: AbortSignal;
@@ -200,6 +201,7 @@ export class LiveShow {
   private memory: LiveMemory;
   private query: ShowStatus['query'] = null;
   private turnFailure: ShowStatus['turnFailure'] = null;
+  private storeFailureTurn: number | undefined;
   private automaticTurnsPaused = false;
   private onAir = false;
   private ending = false;
@@ -815,19 +817,24 @@ export class LiveShow {
   }
 
   /** Only a native failure for the currently displayed topic can change its feedback. */
-  failedTurn(sessionId: string, generation: number, topicSeq: number, code: unknown, pauseAutomatic = false): void {
+  failedTurn(sessionId: string, generation: number, topicSeq: number, code: unknown, pauseAutomatic = false, turn?: number): void {
     if (!this.onAir || sessionId !== this.brainSession
       || generation !== this.sessionGeneration || topicSeq !== this.seq) return;
     if (pauseAutomatic) this.automaticTurnsPaused = true;
+    // The native loop may report the rejection itself as UNKNOWN after the
+    // same topic has already established that its store binding is invalid.
+    if (this.turnFailure?.kind === 'store_unavailable'
+      && (this.storeFailureTurn === undefined || turn === undefined || this.storeFailureTurn === turn)) return;
     if (!this.rehearsal) return;
     this.turnFailure = { kind: code === 'MISSING_CREDENTIAL' ? 'missing_credential' : 'model_error' };
     this.stage.broadcast({ type: 'focus', userIds: [] });
   }
 
-  storeTurnUnavailable(sessionId: string, generation: number, topicSeq: number): void {
+  storeTurnUnavailable(sessionId: string, generation: number, topicSeq: number, turn?: number): void {
     if (!this.onAir || this.ending || this.brainSession !== sessionId
       || this.sessionGeneration !== generation || this.seq !== topicSeq) return;
     this.automaticTurnsPaused = true;
+    this.storeFailureTurn = turn;
     this.turnFailure = { kind: 'store_unavailable' };
     if (this.speaking === 0) this.setBrain('listening');
     this.stage.broadcast({ type: 'focus', userIds: [] });
@@ -941,6 +948,7 @@ export class LiveShow {
           audio: speech ? Buffer.from(speech.audio).toString('base64') : null,
           ...(speech?.timeline.length ? { timeline: speech.timeline } : {}),
           ...(owned ? { owner: owned.owner } : {}),
+          ...(owned?.stopOnInvalidate ? { stopOnInvalidate: true } : {}),
         };
         if (owned?.target === 'managed-stage') {
           const managedSignal = AbortSignal.any([signal, owned.signal]);
@@ -962,7 +970,8 @@ export class LiveShow {
           this.stage.broadcast(event);
           committed = true;
           await done;
-          await audioDone;
+          const audioResult = await audioDone;
+          if (owned?.stopOnInvalidate) outcomeKnown = audioResult === 'ended';
         }
       } finally {
         this.activeSpeech -= 1;
@@ -970,7 +979,7 @@ export class LiveShow {
           this.speaking -= 1;
           this.queued -= 1;
             this.attention.speechEnded(Date.now());
-          if (committed && owned?.target !== 'managed-stage') {
+          if (committed && owned?.target !== 'managed-stage' && (!owned?.stopOnInvalidate || outcomeKnown)) {
             this.lines = [...this.lines, { text, mood, at: start }].slice(-RECENT_LINES);
             this.herLines.push(text);
             this.spoken += [...text].length;

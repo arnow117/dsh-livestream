@@ -82,14 +82,34 @@ export function registrationReader(dataDir: string, execute?: (args: string[], s
   };
 }
 
-const sdk = (name: string): Promise<any> => import('@deepseek-ai/' + name);
+/**
+ * 私有登记在宿主进程里另起一套内存 SDK 根，用到的十项宿主 SDK。
+ *
+ * 说明符必须是字面量。正式安装是复制安装：宿主提供的包只有写进 package.json 的
+ * peerDependencies，才会被安装器挂回安装件；拼接出来的说明符构建期的声明检查
+ * 看不见，标准安装里就解析不到，登记入口因此不挂载（AC-06）。
+ * `as string` 让 TypeScript 不去解析宿主包的类型：这些包的类型不参与插件的
+ * 编译期契约，运行期由宿主提供。
+ */
+const sdk = {
+  protocol: () => import('@deepseek-ai/dsh-typert-protocol' as string),
+  cordis: () => import('@deepseek-ai/cordis' as string),
+  llm: () => import('@deepseek-ai/dsh-llm' as string),
+  sessions: () => import('@deepseek-ai/dsh-session' as string),
+  projections: () => import('@deepseek-ai/dsh-session-projection' as string),
+  prompt: () => import('@deepseek-ai/dsh-system-prompt' as string),
+  tools: () => import('@deepseek-ai/dsh-tools' as string),
+  executor: () => import('@deepseek-ai/dsh-tool-executor-native' as string),
+  agents: () => import('@deepseek-ai/dsh-agent' as string),
+  loop: () => import('@deepseek-ai/dsh-agent-loop' as string),
+};
 
 /** Installs only a Gateway Remote; each call owns an isolated in-memory SDK root. */
 export async function installPrivateRegistration(ctx: any, reader: Reader): Promise<() => void> {
   const [protocol, cordis, llm, sessions, projections, prompt, tools, executor, agents, loop] = await Promise.all([
-    'dsh-typert-protocol', 'cordis', 'dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt',
-    'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop',
-  ].map(sdk));
+    sdk.protocol(), sdk.cordis(), sdk.llm(), sdk.sessions(), sdk.projections(),
+    sdk.prompt(), sdk.tools(), sdk.executor(), sdk.agents(), sdk.loop(),
+  ]);
   let initializer: (this: any) => void;
   class PrivateRegistration extends protocol.TypertRemoteService {
     constructor(scope: any) { super(scope, 'private-registration'); initializer.call(this); }

@@ -104,7 +104,7 @@ it('rehearses both isolated native Harness turns and plugin tools through the bo
       runtime.show.goLive(id);
       clearInterval((runtime.show as any).director);
       (runtime.show as any).director = null;
-      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: scenario === 0 ? '北京当前天气' : 'OBS Studio 许可证' }] }));
+      agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: scenario === 0 ? '北京今天的天气怎么样？' : 'OBS Studio 许可证' }] }));
       await agent.whenIdle();
       expect(modelRound, JSON.stringify({ attempted, events: agent.session.snapshotEvents(0).map((event: any) => event.type) })).toBe(2);
       expect(runtime.show.status().query?.status, JSON.stringify({ calls, events: agent.session.snapshotEvents(0).filter((event: any) => event.type === 'tool/result') })).toBe(scenario === 0 ? 'limited' : 'evidence');

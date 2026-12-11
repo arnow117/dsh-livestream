@@ -93,3 +93,27 @@ describe.skipIf(!sdkFixtureRoot)('owner rehearsal route', () => {
     }
   });
 });
+
+describe('store-aware sound check', () => {
+  it('does not send old product data when the store is bound or unverifiable', async () => {
+    const { createRehearsalHandler } = await import('../src/dsh/rehearsal');
+    const calls: any[] = [];
+    const llm = { async *stream(input: any) { calls.push(input); yield { type: 'text-delta', text: '请到本地舞台提问。' }; } };
+    const handler = createRehearsalHandler({
+      readInput: async () => ({ question: '旧商品多少钱？' }), available: () => true, onAir: () => false,
+      epoch: () => 'epoch', model: () => 'fixture/model',
+      operations: () => ({ script: { persona: '', text: '声音检查' }, products: { items: [{ id: 'x', name: '旧商品', aliases: [], details: '私有旧价格 999 元' }] } }) as any,
+      legacyProductsAllowed: async () => false,
+      tts: () => ({}) as TtsSettings, context: { get: () => llm },
+      speech: async () => ({ audio: new Uint8Array([1, 2, 3]) }),
+    });
+    const result = await handler(new Request('http://127.0.0.1/rehearsal', { method: 'POST' }));
+    expect(result.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].system).toContain('声音检查');
+    expect(calls[0].system).toContain('本地舞台');
+    const modelInput = JSON.stringify(calls[0]);
+    expect(modelInput).not.toContain('私有旧价格 999 元');
+    expect(JSON.parse(calls[0].messages[0].content[0].text).product).toBeNull();
+  });
+});

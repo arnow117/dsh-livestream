@@ -60,4 +60,47 @@ describe('room target persistence through the owner route', () => {
     expect(after.roomControl.controlRevision).toBe(state.roomControl.controlRevision);
     expect(await readFile(join(directory, 'dsh-livestream', 'settings.json'), 'utf8')).toBe(before);
   });
+
+  it('saves each source independently during rehearsal without changing the show or selected platform', async () => {
+    runtime.show.goLive('rehearsal', undefined, undefined, { rehearsal: true });
+    try {
+      const before = await (await routes.get('/api/dsh-livestream/state')!(new Request('http://localhost/'))).json();
+      expect((await save({ sourceIntent: 'douyin', douyinRoomId: '123', controlRevision: before.roomControl.controlRevision })).status).toBe(200);
+      const afterDouyin = await (await routes.get('/api/dsh-livestream/state')!(new Request('http://localhost/'))).json();
+      expect(afterDouyin.settings).toMatchObject({ livePlatform: 'bilibili', roomId: 42, douyinRoomId: '123' });
+      expect(runtime.show.currentSession).toBe('rehearsal');
+      expect(runtime.show.hub.currentConfig).toBeNull();
+      expect((await save({ sourceIntent: 'bilibili', roomId: null, controlRevision: afterDouyin.roomControl.controlRevision })).status).toBe(200);
+      const after = await (await routes.get('/api/dsh-livestream/state')!(new Request('http://localhost/'))).json();
+      expect(after.settings).toMatchObject({ livePlatform: 'bilibili', roomId: null, douyinRoomId: '123' });
+      expect(runtime.show.currentSession).toBe('rehearsal');
+      expect(runtime.show.hub.currentConfig).toBeNull();
+    } finally {
+      runtime.show.endLiveImmediately();
+    }
+  });
+
+  it('rejects source intents that mix platform settings or alter the other source', async () => {
+    expect((await save({ sourceIntent: 'douyin', livePlatform: 'douyin', douyinRoomId: '321' })).status).toBe(400);
+    expect((await save({ sourceIntent: 'douyin', roomId: 7 })).status).toBe(400);
+    expect((await save({ sourceIntent: 'other', douyinRoomId: '321' })).status).toBe(400);
+    expect((await save({ sourceIntent: 'douyin', douyinRoomId: '321' })).status).toBe(409);
+    expect((await save({ sourceIntent: 'douyin', douyinRoomId: '123', controlRevision: 'stale' })).status).toBe(409);
+  });
+
+  it('preserves an active subscription when only the other source is saved', async () => {
+    const active = { platform: 'bilibili' as const, roomId: 42, cookie: '' };
+    const config = vi.spyOn(runtime.show.hub, 'currentConfig', 'get').mockReturnValue(active);
+    const disconnect = vi.spyOn(runtime.show.hub, 'disconnect');
+    try {
+      const state = await (await routes.get('/api/dsh-livestream/state')!(new Request('http://localhost/'))).json();
+      expect((await save({ sourceIntent: 'douyin', douyinRoomId: '987', controlRevision: state.roomControl.controlRevision })).status).toBe(200);
+      expect(runtime.settings.douyinRoomId).toBe('987');
+      expect(runtime.show.hub.currentConfig).toBe(active);
+      expect(disconnect).not.toHaveBeenCalled();
+    } finally {
+      config.mockRestore();
+      disconnect.mockRestore();
+    }
+  });
 });

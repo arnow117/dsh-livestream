@@ -517,8 +517,6 @@ export function Console() {
   const latestHost = useRef<HostState | null>(null);
   latestHost.current = host;
   const [busy, error, run] = useBusy();
-  const [room, setRoom] = useState('');
-  const [platformDraft, setPlatformDraft] = useState<'bilibili' | 'douyin'>('bilibili');
   const [sourceDrafts, setSourceDrafts] = useState({ douyin: '', bilibili: '' });
   const [roomControl, setRoomControl] = useState<RoomControlSnapshot | null>(null);
   const [connectPending, setConnectPending] = useState(false);
@@ -533,6 +531,7 @@ export function Console() {
   const [settingsGroup, setSettingsGroup] = useState<'voice' | 'tools' | 'platform' | 'context'>('voice');
   const [page, setPage] = useState<'live' | 'operations'>('live');
   const [operationsTab, setOperationsTab] = useState<'script' | 'voice'>('script');
+  const [operationsMounted, setOperationsMounted] = useState(false);
   const [workbenchBusy, setWorkbenchBusy] = useState(false);
   const [rehearsalOpen, setRehearsalOpen] = useState(false);
   const [voiceSaving, setVoiceSaving] = useState(false);
@@ -550,8 +549,6 @@ export function Console() {
     setHost(s);
     if (!draftInitialized.current) {
       draftInitialized.current = true;
-      setPlatformDraft(s.settings.livePlatform);
-      setRoom(s.settings.livePlatform === 'douyin' ? s.settings.douyinRoomId : s.settings.roomId ? String(s.settings.roomId) : '');
       setSourceDrafts({ douyin: s.settings.douyinRoomId, bilibili: s.settings.roomId ? String(s.settings.roomId) : '' });
     }
   });
@@ -621,14 +618,7 @@ export function Console() {
   const unknownOperation = roomControl?.operation.state === 'unknown' ? roomControl.operation : null;
   const protectedRoom = unknownOperation?.target ?? settings?.douyinRoomId;
   const unknownDetail = unknownOperation?.error ?? roomError;
-  let roomIsSaved = false;
-  try {
-    roomIsSaved = platformDraft === settings?.livePlatform && (platformDraft === 'douyin'
-      ? parseDouyinRoomId(room) === settings?.douyinRoomId
-      : Number(room) === settings?.roomId && !!settings?.roomId);
-  } catch {
-    roomIsSaved = false;
-  }
+  const roomIsSaved = !!(douyin ? settings?.douyinRoomId : settings?.roomId);
   const localRehearsal = host?.runtime?.localRehearsal === true;
   const bc = liveBc ?? host?.broadcast ?? null;
   const canControlBroadcast = !!host && !douyin && !localRehearsal;
@@ -677,11 +667,6 @@ export function Console() {
     const next = await api('broadcast/stop', { sessionId: bc?.sessionId ?? null });
     setHost(next);
     setLive((current) => ({ ...current, broadcast: next.broadcast }));
-  });
-
-  const saveRoom = () => run(async () => {
-    const target = platformDraft === 'douyin' ? { douyinRoomId: parseDouyinRoomId(room) } : { roomId: Number(room) };
-    setHost(await api('settings', { livePlatform: platformDraft, ...target, controlRevision: host?.roomControl?.controlRevision }));
   });
 
   const roomAction = (path: 'connect' | 'disconnect' | 'collector/stop', extra: Record<string, unknown> = {}) => {
@@ -735,32 +720,32 @@ export function Console() {
   };
 
   const conn = show?.live.state ?? 'idle';
-  const sourceSettings = (prefix: string) => <div className="dl-field">
+  const sourceSettings = () => <div className="dl-field">
     <h3>来源房间</h3>
-    <p className="dl-hint">保存房间、连接订阅和接入本场分别操作。连接不代表发送授权。</p>
+    <p className="dl-hint">保存来源不会切换目标；切换目标使用已保存的房间。连接订阅和接入本场分别操作，连接不代表发送授权。</p>
     {(['douyin', 'bilibili'] as const).map((platform) => {
       const saved = platform === 'douyin' ? settings?.douyinRoomId || null : settings?.roomId ?? null;
       const active = !!saved && roomControl?.target.platform === platform && roomControl.target.roomId === saved && conn !== 'idle';
       const adopted = !!saved && show?.rehearsalSource?.platform === platform && show.rehearsalSource.roomId === saved;
       const label = platform === 'douyin' ? '抖音' : 'B 站';
       return <div className="dl-field" key={platform}>
-        <label htmlFor={`${prefix}-${platform}-source`}>{label}房间</label>
+        <label htmlFor={`live-${platform}-source`}>{label}房间</label>
         <div className="dl-row">
-          <input id={`${prefix}-${platform}-source`} value={sourceDrafts[platform]} disabled={!host || busy} onChange={(event) => {
+          <input id={`live-${platform}-source`} value={sourceDrafts[platform]} disabled={!host || busy} onChange={(event) => {
             const value = platform === 'bilibili' ? event.target.value.replace(/\D/g, '') : event.target.value;
             setSourceDrafts((current) => ({ ...current, [platform]: value }));
           }} />
           <button type="button" disabled={!host || busy || !!unknownOperation} onClick={() => run(async () => {
             const value = sourceDrafts[platform].trim();
             const field = platform === 'douyin' ? { douyinRoomId: value ? parseDouyinRoomId(value) : '' } : { roomId: value ? Number(value) : null };
-            const previousRoom = platform === 'douyin' ? settings?.douyinRoomId ?? '' : settings?.roomId ? String(settings.roomId) : '';
             const updated = await api('settings', { sourceIntent: platform, ...field, controlRevision: host?.roomControl.controlRevision });
             setHost(updated);
-            if (platformDraft === platform) {
-              const savedRoom = platform === 'douyin' ? updated.settings.douyinRoomId : updated.settings.roomId ? String(updated.settings.roomId) : '';
-              setRoom((draft) => draft === previousRoom ? savedRoom : draft);
-            }
-          })}>保存{label}</button>
+            setSourceDrafts((current) => ({ ...current, [platform]: platform === 'douyin' ? updated.settings.douyinRoomId : updated.settings.roomId ? String(updated.settings.roomId) : '' }));
+          })}>保存{label}来源</button>
+          <button type="button" disabled={!host || busy || !saved || settings?.livePlatform === platform || !!unknownOperation} onClick={() => run(async () => {
+            const target = platform === 'douyin' ? { douyinRoomId: saved } : { roomId: saved };
+            setHost(await api('settings', { livePlatform: platform, ...target, controlRevision: host?.roomControl.controlRevision }));
+          })}>{settings?.livePlatform === platform ? '当前目标' : `切换目标到${label}`}</button>
           {show?.rehearsal && saved && !active && <button type="button" disabled={busy || connectPending || conn !== 'idle' || !!unknownOperation || (localRehearsal && platform === 'bilibili')} onClick={() => roomAction('connect', { action: 'connect', source: { platform, roomId: saved } })}>连接{label}</button>}
           {show?.rehearsal && active && conn === 'connected' && !adopted && <button type="button" disabled={busy || !!unknownOperation} onClick={() => roomAction('connect', { action: 'adopt', source: { platform, roomId: saved } })}>接入本场</button>}
           {show?.rehearsal && active && <button type="button" onClick={() => roomAction('disconnect')}>断开{label}订阅</button>}
@@ -863,10 +848,10 @@ export function Console() {
     <div className={`dl-room${show?.onAir ? ' dl-live' : ''}`}>
       <nav aria-label="直播导航" className="dl-navigation">
         <button aria-pressed={page === 'live' && !drawer} disabled={drawer && voiceSaving} onClick={() => { setDrawer(false); setPage('live'); }}>直播台</button>
-        <button aria-pressed={page === 'operations' && !drawer} disabled={drawer && voiceSaving} onClick={() => { setDrawer(false); setOperationsTab('script'); setPage('operations'); }}>运营后台</button>
+        <button aria-pressed={page === 'operations' && !drawer} disabled={drawer && voiceSaving} onClick={() => { setDrawer(false); setOperationsMounted(true); setOperationsTab('script'); setPage('operations'); }}>运营后台</button>
         <button aria-pressed={drawer} onClick={() => setDrawer(true)}>设置</button>
       </nav>
-      {page === 'operations' && <OperationsConsole initialTab={operationsTab} hidden={drawer}
+      {operationsMounted && <OperationsConsole initialTab={operationsTab} hidden={drawer || page !== 'operations'}
         voice={host?.workbench?.candidate ? <PersonalVoicePanel view={host.workbench} refresh={refresh} disabled={busy || drawer} workbenchBusy={workbenchBusy} /> : null}
         stageDesign={host?.stageDesign ? <StageDesignPanel view={host.stageDesign} stageUrl={host.stageUrl} onSaved={(updated) => setHost((previous) => previous ? { ...previous, stageDesign: updated } : previous)} /> : null}
         stage={stageControls}
@@ -931,7 +916,7 @@ export function Console() {
             stageUrl: host.stageUrl ?? '',
           }}
           locateRoom={() => {
-            const input = document.getElementById('live-room');
+            const input = document.getElementById('live-douyin-source');
             input?.scrollIntoView({ block: 'center', behavior: 'smooth' });
             (input as HTMLInputElement | null)?.focus({ preventScroll: true });
           }}
@@ -957,35 +942,17 @@ export function Console() {
         {bc?.phase === 'face' && bc.faceQr && <FaceModal qr={bc.faceQr} onCancel={stopBroadcast} />}
 
         <section className="dl-field dl-room-control" aria-labelledby="room-control-title">
-          {sourceSettings('live')}
+          {sourceSettings()}
           <div className="dl-room-heading">
-            <h2 id="room-control-title">直播间</h2>
+            <h2 id="room-control-title">当前目标</h2>
           <p className="dl-hint">已保存：{settings?.livePlatform === 'douyin' ? '抖音' : 'B 站'} {settings?.livePlatform === 'douyin' ? settings.douyinRoomId || '未设置' : settings?.roomId ?? '未设置'}</p>
           </div>
-          <div className="dl-room-fields">
-          <div className="dl-room-field">
-          <label htmlFor="live-platform">平台</label>
-          <select id="live-platform" value={platformDraft} disabled={busy} onChange={(event) => {
-            const platform = event.target.value as 'bilibili' | 'douyin';
-            setPlatformDraft(platform);
-            setRoom(platform === 'douyin' ? settings?.douyinRoomId ?? '' : settings?.roomId ? String(settings.roomId) : '');
-          }}>
-            <option value="bilibili">B 站</option>
-            <option value="douyin">抖音只读接入 / 本地舞台</option>
-          </select>
-          </div>
-          <div className="dl-room-field">
-          <label htmlFor="live-room">{platformDraft === 'douyin' ? '抖音房间号或完整直播间地址' : 'B 站直播间房间号'}</label>
-          <div className="dl-row">
-            <input id="live-room" value={room} placeholder={platformDraft === 'douyin' ? '数字房间号或 https://live.douyin.com/数字' : '直播间网址最后那串数字'} onChange={(event) => setRoom(platformDraft === 'douyin' ? event.target.value : event.target.value.replace(/\D/g, ''))} />
-            <button disabled={busy || !room || !!unknownOperation} onClick={saveRoom}>保存</button>
-            {!workbenchDanmaku && (conn === 'idle' && !connectPending
-              ? <button disabled={busy || !roomIsSaved || (!!roomControl && roomControl.operation.state !== 'idle') || (localRehearsal && !douyin)} onClick={() => roomAction('connect', { action: 'connect' })}>连接</button>
-              : <button onClick={() => roomAction('disconnect')}>{roomControl && roomControl.target.platform !== settings?.livePlatform ? '断开当前订阅' : '断开订阅'}</button>)}
-            {!workbenchDanmaku && douyin && conn === 'error' && <button disabled={busy || !!roomControl?.operation && roomControl.operation.state !== 'idle'} onClick={() => roomAction('connect', { action: 'retry' })}>重试连接</button>}
-          </div>
-          </div>
-          </div>
+          {!workbenchDanmaku && <div className="dl-row">
+            {conn === 'idle' && !connectPending
+              ? <button disabled={busy || !roomIsSaved || (!!roomControl && roomControl.operation.state !== 'idle') || (localRehearsal && !douyin)} onClick={() => roomAction('connect', { action: 'connect' })}>连接当前目标</button>
+              : <button onClick={() => roomAction('disconnect')}>断开当前订阅</button>}
+            {douyin && conn === 'error' && <button disabled={busy || !!roomControl?.operation && roomControl.operation.state !== 'idle'} onClick={() => roomAction('connect', { action: 'retry' })}>重试连接</button>}
+          </div>}
           {!workbenchDanmaku && <div className="dl-room-status">
           <p className="dl-hint" aria-live="polite">连接状态：{connectPending ? '连接中' : conn !== 'idle' && roomControl && roomControl.target.platform !== settings?.livePlatform
             ? `当前订阅 ${roomControl.target.platform === 'douyin' ? '抖音' : 'B 站'} ${roomControl.target.roomId ?? ''}（${CONN_TEXT[conn] ?? conn}）`
@@ -1008,7 +975,7 @@ export function Console() {
           </div>}
           {roomError && !unknownOperation && !workbenchDanmaku && <p role="alert" className="dl-error">{roomError}</p>}
           {!roomIsSaved && <p className="dl-hint">请先保存房间，再连接。</p>}
-          {localRehearsal && platformDraft === 'bilibili' && <p className="dl-hint">本地彩排模式不能连接 B 站直播间。</p>}
+          {localRehearsal && !douyin && <p className="dl-hint">本地彩排模式不能连接 B 站直播间。</p>}
           {!douyin && settings?.roomId ? (
             <label className="dl-check"><input type="checkbox" checked={settings.ownRooms.includes(settings.roomId)} onChange={(event) => choose({ ownRoom: event.target.checked })} /> 这是我自己的直播间：记住常来的观众（别人的直播间只旁观，不记）</label>
           ) : null}
@@ -1049,7 +1016,7 @@ export function Console() {
                 </div>
               </div>
               {show?.onAir && <CurrentProduct key={`${show.brainSession ?? "live"}-${page}`} />}
-              {host?.workbench?.candidate && <button className="dl-link dl-manage-voice" onClick={() => { setOperationsTab('voice'); setPage('operations'); }}>管理我的音色</button>}
+              {host?.workbench?.candidate && <button className="dl-link dl-manage-voice" onClick={() => { setOperationsMounted(true); setOperationsTab('voice'); setPage('operations'); }}>管理我的音色</button>}
               <div className="dl-skins">
                 <span className="dl-label">主题</span>
                 <div className="dl-skin-list">
@@ -1071,7 +1038,7 @@ export function Console() {
               </div>
               {/* 主题旁的本机音视频与本地试播（REQ-023 / FEAT-020-T002）：设备授权与输出都在独立舞台窗口；
                   连接状态复用预览旁唯一控制器的同一份投影 */}
-              <LocalStagePanel controller={localStage} onAir={!!show?.onAir} />
+              <LocalStagePanel controller={localStage} onAir={!!show?.onAir} stageAvailable={!!host?.stageUrl} />
             </section>
 
           </main>
@@ -1162,14 +1129,15 @@ export function Console() {
               <p className="dl-hint">默认关闭。开启后本机彩排的主播可以匿名搜索、播放、停止 B 站公开视频（只读公开访问，不使用开播账号，也没有公屏发送、私信等账号操作）。只在未开始直播时可改；正式 B 站和抖音直播场次不提供这个开关的能力。</p>
               <label><input type="checkbox" checked={settings?.rehearsalVideoEnabled ?? false} disabled={busy} onChange={(event) => { const enabled = event.target.checked; run(async () => { await api('settings', { rehearsalVideoEnabled: enabled }); await refresh(); }); }} /> 启用 B 站视频点播</label>
               <p className="dl-hint">FEAT-023：开关本身随时可存；能力只在本机彩排的场次里生效（媒体来源与观众来源互相独立），正式 B 站和抖音直播场次不提供这个开关的能力。</p>
+              <p className="dl-hint">绑定门店的会话受门店工具权限限制，即使开启也不提供视频点播。</p>
               <h4>示例工具（文本变换）</h4>
-              <p className="dl-hint">默认关闭。开启后本场主播多一个公开示例工具 <code>example_text_transform</code>：只在本机做文本变换，不访问网络、不改变任何设置，也不需要平台账号。使用方法见公开贡献指南里的示例工具说明。</p>
+              <p className="dl-hint">默认关闭。开启后，未绑定门店的主播会话可使用公开示例工具 <code>example_text_transform</code>：只在本机做文本变换，不访问网络、不改变任何设置，也不需要平台账号。绑定门店的会话受门店工具权限限制，不提供此工具。使用方法见公开贡献指南里的示例工具说明。</p>
               <label><input type="checkbox" checked={settings?.exampleToolEnabled ?? false} disabled={busy} onChange={(event) => { const enabled = event.target.checked; run(async () => { await api('settings', { exampleToolEnabled: enabled }); await refresh(); }); }} /> 启用示例文本变换工具</label>
             </section>
             <section className="dl-editor-card dl-settings-group" id="livestream-settings-platform" hidden={settingsGroup !== 'platform'} tabIndex={-1}>
             <label><input type="checkbox" checked={settings?.exampleSourceEnabled ?? false} disabled={busy} onChange={(event) => choose({ exampleSourceEnabled: event.target.checked })} /> 启用本地示例来源（只用于本机彩排）</label>
             <h3>平台与公屏</h3>
-            {sourceSettings('settings')}
+            <p className="dl-hint">来源房间和目标在直播台统一管理。</p><button type="button" onClick={() => { setDrawer(false); setPage('live'); }}>前往直播台管理房间</button>
             {host?.publicChatSettings && <PublicChatSettingsPanel saved={host.publicChatSettings} targetKey={publicChatTarget(host)} onView={readPublicChat} onAction={publicChatAction} onSave={async (value) => {
               const target = publicChatTarget(host);
               const updated = await api('settings', { publicChat: value });
@@ -1859,6 +1827,19 @@ export const CONSOLE_CSS = STAGE_DESIGN_CSS + `
 .dl-operations-content,.dl-editor-card,.dl-catalog-grid,.dl-product-editor{min-width:0}
 .dl-editor-card{display:flex;flex-direction:column;gap:14px}
 .dl-editor-card p{margin:0;overflow-wrap:anywhere}
+.dl-operations-content{display:flex;flex-direction:column;gap:16px}
+.dl-store-status{gap:8px;color:var(--dl-dim);font-size:13px;line-height:1.5}
+.dl-store-status h2{color:var(--dl-text);margin-bottom:4px}
+.dl-store-products{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.dl-store-products li{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0;padding:10px 12px;border:1px solid var(--dl-line);border-radius:12px;background:var(--dl-sunken)}
+.dl-editor-card .dl-store-product-choice{display:flex;flex-direction:row;align-items:flex-start;gap:10px;min-width:0;flex:1;color:var(--dl-text);cursor:pointer}
+.dl-room .dl-store-product-choice input[type=checkbox]{flex:none;width:18px;height:18px;padding:0;margin:2px 0 0;accent-color:#2376cc}
+.dl-store-product-choice > span{display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere}
+.dl-store-product-choice strong{font-size:14px}.dl-store-product-meta{font-size:12px;color:var(--dl-dim)}
+.dl-store-product-edit{flex:none;color:light-dark(#145aaf,#a8d4ff);font-size:13px;padding:10px 4px}
+.dl-room :is(button,input,select,textarea,a):focus-visible{outline:3px solid #3fa3ff;outline-offset:2px}
+@container (max-width:480px){.dl-store-products li{align-items:flex-start;flex-wrap:wrap}.dl-store-product-edit{margin-left:28px}}
+
 .dl-editor-card .dl-hint,.dl-workbench .dl-hint{color:var(--dl-dim)}
 .dl-editor-card label,.dl-voice-library label{display:flex;flex-direction:column;align-items:stretch;gap:6px;color:var(--dl-dim);font-size:13px}
 .dl-editor-card input:not([type="checkbox"]),.dl-editor-card textarea,.dl-editor-card select{box-sizing:border-box;width:100%;min-width:0}

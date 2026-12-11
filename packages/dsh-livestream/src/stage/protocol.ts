@@ -243,7 +243,7 @@ export type StageEvent =
    * 她说一句话。timeline：逐字时间（音频里的毫秒 → 亮到第几个字），字幕按实际播放位置走；
    * 没有时（没语音、旧版身体）按 estimateMs 匀速走
    */
-  | { v: 1; type: 'say'; id: string; text: string; mood: string; audio: string | null; estimateMs: number; timeline?: Array<{ chars: number; atMs: number }>; speaker?: string; owner?: StageOutputOwner; managed?: { protocol: typeof MANAGED_STAGE_PROTOCOL; watcherId: string; nonce: string }; at: number }
+  | { v: 1; type: 'say'; id: string; text: string; mood: string; audio: string | null; estimateMs: number; timeline?: Array<{ chars: number; atMs: number }>; speaker?: string; owner?: StageOutputOwner; stopOnInvalidate?: boolean; managed?: { protocol: typeof MANAGED_STAGE_PROTOCOL; watcherId: string; nonce: string }; at: number }
   | { v: 1; type: 'invalidate'; owner: StageOutputOwner; at: number }
   | { v: 1; type: 'output'; epoch: string | null; at: number }
   | { v: 1; type: 'brain'; state: BrainState; detail?: string; at: number }

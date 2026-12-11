@@ -237,10 +237,11 @@ describe('session context save flow', () => {
     expect(await readFile(settingsFile, 'utf8')).toBe(before);
     expect(JSON.parse(await readFile(settingsFile, 'utf8')).sessionContext.revision).toBe(revisionBefore);
     expect(sessionContext.stateView().active?.sessionId).toBeUndefined();
-    // 创建路径同诊断一致：启用来源没有声明 → 新会话无 Skill（unavailable 语义，不扩权）
+    // 测试宿主未提供原生创建服务；失败回执带回同一份诊断，方便主人继续检查设置。
     const created = await post('sessions', {});
-    const loaded = created.body.sessionContext.skills ?? [];
-    expect(loaded.length).toBe(0);
+    expect(created.status).toBe(503);
+    expect(created.body.sessionContext.saved.revision).toBe(revisionBefore);
+    expect(created.body.sessionContext.health.entries.find((candidate: any) => candidate.kind === 'skill' && candidate.enabled)?.status).toBe('not_found');
     // 恢复声明后重查回到 valid（recheck 有真实 1 秒限频窗口，需要真实流逝）
     await writeFileFs(join(dir, 'health-container', 'SKILL.md'), '---\nname: health-skill\ndescription: 健康重查来源。\n---\n健康正文。\n');
     await new Promise((resolve) => setTimeout(resolve, 1100));

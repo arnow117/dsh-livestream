@@ -84,6 +84,48 @@ function assertJsonText(value: unknown, depth = 0): void {
   }
 }
 
+/** Decode on-disk v1 bytes without the online running-to-unknown projection. */
+export function decodeWorkbenchJournal(bytes: Buffer): JournalFile {
+  const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as JournalFile;
+  assertJsonText(raw);
+  if (!raw || raw.schemaVersion !== 1 || !Array.isArray(raw.records)) throw new Error('bad journal');
+  if (!raw.records.every((entry) => entry && entry.schemaVersion === 1
+    && typeof entry.opId === 'string' && typeof entry.startedAt === 'number'
+    && ['service-start', 'service-stop', 'room-subscribe', 'voice-job', 'voice-upload'].includes(entry.kind)
+    && ['running', 'settled', 'unknown'].includes(entry.state)
+    && (entry.instanceId === null || typeof entry.instanceId === 'string')
+    && (entry.resourceId === null || typeof entry.resourceId === 'string')
+    && (entry.settledAt === null || typeof entry.settledAt === 'number')
+    && (entry.detail === null || typeof entry.detail === 'string')
+    && (entry.serviceId === undefined || ['collector', 'voice'].includes(entry.serviceId))
+    && (entry.installationId === undefined || /^[a-f0-9]{64}$/.test(entry.installationId))
+    && (entry.startOpId === undefined || /^[a-f0-9]{24}$/.test(entry.startOpId))
+    && (entry.serviceId === undefined || (['service-start', 'service-stop'].includes(entry.kind) && entry.installationId !== undefined
+      && typeof entry.instanceId === 'string' && /^[a-f0-9]{24}$/.test(entry.instanceId)
+      && (entry.kind === 'service-start' ? entry.startOpId === undefined : entry.startOpId !== undefined)))
+    && (entry.serviceId !== undefined || (entry.installationId === undefined && entry.startOpId === undefined)))) throw new Error('bad journal record');
+  const sessions = raw.sessionCreates;
+  if (sessions !== undefined && (!Array.isArray(sessions) || !sessions.every((entry) => entry &&
+    typeof entry.preparationId === 'string' && typeof entry.sessionId === 'string' &&
+    (entry.workspaceId === null || typeof entry.workspaceId === 'string') && typeof entry.preset === 'string' && typeof entry.managed === 'boolean' &&
+    (entry.requestedWorkspaceId === undefined || (
+      (entry.requestedWorkspaceId === null || (typeof entry.requestedWorkspaceId === 'string'
+        && entry.requestedWorkspaceId.length > 0 && entry.requestedWorkspaceId.length <= 128)) &&
+      (entry.workspaceId === null || entry.workspaceId === entry.requestedWorkspaceId))) &&
+    (entry.replaceSessionId === undefined || entry.replaceSessionId === null ||
+      (typeof entry.replaceSessionId === 'string' && entry.replaceSessionId.length > 0)) &&
+    ['running', 'unknown', 'settled'].includes(entry.state) && [null, 'created', 'failed'].includes(entry.result) &&
+    (entry.cwd === undefined || entry.cwd === null || typeof entry.cwd === 'string') &&
+    (entry.intent === undefined || entry.intent === 'platform' || entry.intent === 'rehearsal') &&
+    (entry.platformTarget === undefined || (entry.intent === 'platform' && validPlatformTarget(entry.platformTarget))) &&
+    (entry.storeActivation === undefined || (entry.result === 'created' &&
+      (entry.storeActivation === 'confirmed' || entry.storeActivation === 'unconfirmed'))) &&
+    (entry.unpreparedStageAllowed === undefined || (entry.preparationId === entry.sessionId && entry.platformTarget !== undefined
+      && typeof entry.unpreparedStageAllowed === 'boolean'
+      && (!entry.unpreparedStageAllowed || (entry.state === 'settled' && entry.result === 'created'))))))) throw new Error('bad session journal');
+  return raw;
+}
+
 export class WorkbenchJournal {
   private readonly file: string;
   private records: WorkbenchOperationRecord[] = [];
@@ -101,43 +143,7 @@ export class WorkbenchJournal {
     try {
       if (!lstatSync(this.file).isFile()) throw new Error('invalid journal path');
       const bytes = readFileSync(this.file);
-      const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as JournalFile;
-      assertJsonText(raw);
-      if (!raw || raw.schemaVersion !== 1 || !Array.isArray(raw.records)) throw new Error('bad journal');
-      if (!raw.records.every((entry) => entry && entry.schemaVersion === 1
-        && typeof entry.opId === 'string' && typeof entry.startedAt === 'number'
-        && ['service-start', 'service-stop', 'room-subscribe', 'voice-job', 'voice-upload'].includes(entry.kind)
-        && ['running', 'settled', 'unknown'].includes(entry.state)
-        && (entry.instanceId === null || typeof entry.instanceId === 'string')
-        && (entry.resourceId === null || typeof entry.resourceId === 'string')
-        && (entry.settledAt === null || typeof entry.settledAt === 'number')
-        && (entry.detail === null || typeof entry.detail === 'string')
-        && (entry.serviceId === undefined || ['collector', 'voice'].includes(entry.serviceId))
-        && (entry.installationId === undefined || /^[a-f0-9]{64}$/.test(entry.installationId))
-        && (entry.startOpId === undefined || /^[a-f0-9]{24}$/.test(entry.startOpId))
-        && (entry.serviceId === undefined || (['service-start', 'service-stop'].includes(entry.kind) && entry.installationId !== undefined
-          && typeof entry.instanceId === 'string' && /^[a-f0-9]{24}$/.test(entry.instanceId)
-          && (entry.kind === 'service-start' ? entry.startOpId === undefined : entry.startOpId !== undefined)))
-        && (entry.serviceId !== undefined || (entry.installationId === undefined && entry.startOpId === undefined)))) throw new Error('bad journal record');
-      const sessions = raw.sessionCreates;
-      if (sessions !== undefined && (!Array.isArray(sessions) || !sessions.every((entry) => entry &&
-        typeof entry.preparationId === 'string' && typeof entry.sessionId === 'string' &&
-        (entry.workspaceId === null || typeof entry.workspaceId === 'string') && typeof entry.preset === 'string' && typeof entry.managed === 'boolean' &&
-        (entry.requestedWorkspaceId === undefined || (
-          (entry.requestedWorkspaceId === null || (typeof entry.requestedWorkspaceId === 'string'
-            && entry.requestedWorkspaceId.length > 0 && entry.requestedWorkspaceId.length <= 128)) &&
-          (entry.workspaceId === null || entry.workspaceId === entry.requestedWorkspaceId))) &&
-        (entry.replaceSessionId === undefined || entry.replaceSessionId === null ||
-          (typeof entry.replaceSessionId === 'string' && entry.replaceSessionId.length > 0)) &&
-        ['running', 'unknown', 'settled'].includes(entry.state) && [null, 'created', 'failed'].includes(entry.result) &&
-        (entry.cwd === undefined || entry.cwd === null || typeof entry.cwd === 'string') &&
-        (entry.intent === undefined || entry.intent === 'platform' || entry.intent === 'rehearsal') &&
-        (entry.platformTarget === undefined || (entry.intent === 'platform' && validPlatformTarget(entry.platformTarget))) &&
-        (entry.storeActivation === undefined || (entry.result === 'created' &&
-          (entry.storeActivation === 'confirmed' || entry.storeActivation === 'unconfirmed'))) &&
-        (entry.unpreparedStageAllowed === undefined || (entry.preparationId === entry.sessionId && entry.platformTarget !== undefined
-          && typeof entry.unpreparedStageAllowed === 'boolean'
-          && (!entry.unpreparedStageAllowed || (entry.state === 'settled' && entry.result === 'created'))))))) throw new Error('bad session journal');
+      const raw = decodeWorkbenchJournal(bytes);
       this.records = raw.records;
       this.extra = { ...raw };
       this.diskBytes = bytes;

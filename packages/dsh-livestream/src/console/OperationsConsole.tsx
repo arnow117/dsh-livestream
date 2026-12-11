@@ -36,6 +36,9 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
   const saving = useRef(false);
   const scriptDirty = useRef(false);
   const productsDirty = useRef(false);
+  const showDirty = useRef(false);
+  const bindingKey = useRef<string | null>(null);
+  useEffect(() => setTab(initialTab), [initialTab]);
 
   const load = async () => {
     if (saving.current) return;
@@ -53,12 +56,19 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
       if (!response.ok || !result.ok) throw new Error(result.error || '读取运营资料失败');
       if (!mounted.current || sequence !== readSequence.current || controller.signal.aborted) return;
       setView(result);
-      setShowIds(result.plan?.ids ?? []); setCurrentId(result.plan?.currentId ?? '');
+      const nextKey = result.catalog?.status === 'bound' ? `${result.catalog.bindingId}:${result.catalog.bindingRevision}` : result.catalog?.status === 'local' ? 'local' : null;
+      const bindingChanged = nextKey !== null && bindingKey.current !== null && nextKey !== bindingKey.current;
+      if (bindingChanged) showDirty.current = false;
+      if (!showDirty.current && result.catalog?.status !== 'unavailable') {
+        setShowIds(result.plan?.ids ?? []); setCurrentId(result.plan?.currentId ?? '');
+      }
+      if (nextKey !== null) bindingKey.current = nextKey;
       if (!scriptDirty.current) { setScript(result.operations.script.text); setOpening(result.operations.script.opening ?? ''); setPersona(result.operations.script.persona ?? ''); }
       if (result.catalog && result.catalog.status !== 'local') { productsDirty.current = false; setItems(result.operations.products.items); }
       else if (!productsDirty.current) setItems(result.operations.products.items);
       setReadState('ready');
-      if (scriptDirty.current || productsDirty.current) setMessage('已重新读取，未保存草稿已保留，请核对后保存。');
+      if (bindingChanged) setMessage('门店绑定已变化，原选品草稿已清除，请重新选择。');
+      else if (scriptDirty.current || productsDirty.current || showDirty.current) setMessage('已重新读取，未保存草稿已保留，请核对后保存。');
     } catch (error) {
       if (!mounted.current || sequence !== readSequence.current || controller.signal.aborted) return;
       setReadState('error');
@@ -71,9 +81,11 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
     mounted.current = true;
     void load();
     const refresh = () => { if (document.visibilityState === 'visible') void load(); };
+    const beforeUnload = (event: BeforeUnloadEvent) => { if (showDirty.current || scriptDirty.current || productsDirty.current) { event.preventDefault(); event.returnValue = ''; } };
+    window.addEventListener('beforeunload', beforeUnload);
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
-    return () => { mounted.current = false; readSequence.current++; readController.current?.abort(); window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh); };
+    return () => { mounted.current = false; readSequence.current++; readController.current?.abort(); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh); };
   }, []);
   const save = async (body: OperationsSave) => {
     if (saving.current || reading.current || readState !== 'ready') return;
@@ -102,16 +114,21 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
     }
   };
   const saveShowProducts = async () => {
-    if (!view?.catalog || view.catalog.status !== 'bound' || busy || reading.current) return;
+    if (!view?.catalog || view.catalog.status !== 'bound' || busy || saving.current || reading.current) return;
+    saving.current = true;
     setBusy(true); setMessage('');
     try {
       const key = `${view.catalog.bindingId}:${view.catalog.bindingRevision}`;
       const response = await fetch('/api/dsh-livestream/operations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ domain: 'show-products', ids: showIds, currentId: currentId || null, key, revision: view.operations.products.revision }) });
       const result = await response.json() as ResponseView;
       if (!response.ok || !result.ok) throw new Error(result.error || '选品保存失败');
-      setMessage('本场选品已更新。');
-    } catch (error) { setMessage((error as Error).message); }
-    finally { setBusy(false); }
+      showDirty.current = false;
+      if (!mounted.current) return;
+      setView((previous) => previous ? { ...previous, ...result } : result);
+      setShowIds(result.plan?.ids ?? showIds); setCurrentId(result.plan ? result.plan.currentId ?? '' : currentId);
+      setMessage('本场选品已保存。');
+    } catch (error) { if (mounted.current) setMessage((error as Error).message || '选品保存失败'); }
+    finally { saving.current = false; if (mounted.current) setBusy(false); }
   };
   const locked = busy || readState !== 'ready' || !view;
   const change = (index: number, patch: Partial<LiveProduct>) => {
@@ -129,7 +146,7 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
     </nav>
     <div className="dl-operations-content">
     {readState === 'loading' && <p role="status">正在读取运营资料…</p>}
-    {view?.catalog && <div className="dl-editor-card" aria-label="门店与会话状态">
+    {view?.catalog && <div className="dl-editor-card dl-store-status" aria-label="门店与会话状态"><h2>门店与会话</h2>
       <p>当前门店：{view.catalog.status === 'bound' ? view.catalog.storeId : view.catalog.status === 'local' ? '未绑定' : '不可用'}</p>
       <p>迎宾岗位：{roleStatus(roles?.greetingAvailable ?? bundleAvailable, roles?.greetingLoaded)}；导购岗位：{roleStatus(roles?.salesAvailable ?? bundleAvailable, roles?.salesLoaded)}</p>
       <p>下场工作目录：{view.sessionContext?.saved?.config.enabled && view.sessionContext.saved.config.cwd ? view.sessionContext.saved.config.cwd : '默认工作区'}</p>
@@ -148,23 +165,29 @@ export function OperationsConsole({ voice, stageDesign, stage, initialTab = 'scr
       <p className="dl-hint">可填开场、重点话题、表达方式和收尾。</p>
       <div className="dl-row"><button className="dl-primary" disabled={locked} onClick={() => { if (view) void save({ domain: 'script', expectedRevision: view.operations.script.revision, text: script, opening, persona }); }}>保存给下一场</button>
       <button disabled={locked} onClick={() => { if (view && !reading.current && !saving.current) { setScript(view.operations.script.text); setOpening(view.operations.script.opening ?? ''); setPersona(view.operations.script.persona ?? ''); scriptDirty.current = false; setMessage('已恢复已保存话术。'); } }}>恢复已保存</button></div>
-    </div> : tab === 'products' && !view ? <div className="dl-editor-card"><h2>商品列表</h2><p>商品资料正在读取或不可用。</p><button disabled>新增商品</button><button disabled>保存商品</button></div> : tab === 'products' && view?.catalog?.status !== 'local' && view?.catalog ? <div className="dl-editor-card">
+    </div> : tab === 'products' && !view ? <div className="dl-editor-card"><h2>商品列表</h2><p>{readState === 'loading' ? '正在读取商品资料…' : '商品资料读取失败，请重新读取。'}</p></div> : tab === 'products' && view?.catalog?.status !== 'local' && view?.catalog ? <div className="dl-editor-card">
       <h2>商品列表</h2>
       {view.catalog.status === 'unavailable' ? <p role="status">门店商品暂不可用，请重新读取。</p> : <>
-        <p>门店线上商品 · 版本 {view.operations.products.revision}</p>
-        <ul>{(view.operations.products.items as StoreItem[]).map((item) => <li key={item.id}>
-          <label><input type="checkbox" checked={showIds.includes(item.id)} disabled={busy} onChange={(event) => {
+        <p className="dl-hint">门店线上商品 · 版本 {view.operations.products.revision} · 已选 {showIds.length} 款</p>
+        {view.operations.products.items.length === 0 ? <p className="dl-hint">门店暂无线上商品，请在门店后台添加后重新读取。</p> :
+        <ul className="dl-store-products">{(view.operations.products.items as StoreItem[]).map((item) => <li key={item.id}>
+          <label className="dl-store-product-choice"><input type="checkbox" checked={showIds.includes(item.id)} disabled={busy} onChange={(event) => {
             const checked = event.target.checked;
+            showDirty.current = true;
             setShowIds((ids) => checked ? [...ids, item.id] : ids.filter((id) => id !== item.id));
             if (!checked && currentId === item.id) setCurrentId('');
-          }} /> 本场选品：<strong>{item.name}</strong> <span>规格 {item.id} · {item.details}</span></label>{' '}
-          {item.editUrl && <a href={item.editUrl} target="_blank" rel="noopener noreferrer">编辑商品</a>}
-        </li>)}</ul>
-        <label>当前讲解款 <select value={currentId} disabled={busy} onChange={(event) => setCurrentId(event.target.value)}>
+            setMessage('本场选品有未保存的修改。');
+          }} /><span><strong>{item.name}</strong><span className="dl-store-product-meta">规格 {item.id} · {item.details || '暂无详情'}</span></span></label>
+          {item.editUrl && <a className="dl-store-product-edit" href={item.editUrl} target="_blank" rel="noopener noreferrer" aria-label={`在门店后台编辑 ${item.name}（新窗口）`}>门店后台编辑 ↗</a>}
+        </li>)}</ul>}
+        <label>当前讲解款 <select value={currentId} disabled={busy} onChange={(event) => { showDirty.current = true; setCurrentId(event.target.value); setMessage('本场选品有未保存的修改。'); }}>
           <option value="">未选择</option>{view.operations.products.items.filter((item) => showIds.includes(item.id)).map((item) => <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>)}
-        </select></label>{' '}<button disabled={busy} onClick={() => void saveShowProducts()}>保存本场选品</button>
+        </select></label>
+        <div className="dl-row"><button className="dl-primary" disabled={busy} onClick={() => void saveShowProducts()}>{busy ? '正在保存…' : '保存本场选品'}</button>
+        <button disabled={busy} onClick={() => void load()}>重新读取</button>
+        {showDirty.current && <button disabled={busy} onClick={() => { setShowIds(view.plan?.ids ?? []); setCurrentId(view.plan?.currentId ?? ''); showDirty.current = false; setMessage('已恢复上次读取的选品。'); }}>放弃未保存选品</button>}</div>
       </>}
-      <button disabled={busy} onClick={() => void load()}>重新读取</button>
+      {view.catalog.status === 'unavailable' && <button disabled={busy} onClick={() => void load()}>重新读取</button>}
     </div> : tab === 'products' ? <div className="dl-editor-card">
       <div className="dl-editor-heading"><div><h2>商品列表</h2><p className="dl-hint">保存后的下一次查询使用新资料。资料缺项时 Agent 会说明。</p></div>
       <button disabled={locked || items.length >= 50} onClick={() => { if (!reading.current && !saving.current) { const item = { id: crypto.randomUUID(), name: '', aliases: [], details: '' }; productsDirty.current = true; setItems((old) => [...old, item]); setSelectedId(item.id); } }}>新增商品</button></div>

@@ -36,6 +36,8 @@ import {
   sha256File, validateReleaseRecord, writeJsonAtomic, writeSha256Sums,
 } from './lib.mjs';
 
+import { assertPublicArchive } from '../../packages/dsh-livestream/release/workbench/registration-variant.mjs';
+
 const USAGE = 'promote --alpha-record <release.json> --alpha-archive <归档> --stable-out <目录> [--registered-record <原始登记副本>] [--execute --confirm <releaseId> --registered-record <原始登记副本>]';
 
 const BOOLEAN_FLAGS = new Set(['execute']);
@@ -198,6 +200,7 @@ async function main() {
   const evidenceProblems = await collectEvidenceProblems(record, recordDir);
 
   const archive = resolve(flags['alpha-archive']);
+  await assertPublicArchive(archive);
   const archiveSha256 = await sha256File(archive);
   const installIdentity = await archiveIdentity(archive);
   const byteIdentity = {

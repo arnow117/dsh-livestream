@@ -147,6 +147,7 @@ export function StageWindowEntry({ controller }: { controller: LocalStageControl
     <span className="dl-stage-entry">
       <button
         type="button"
+        id="local-stage-entry"
         className={bound ? 'dl-stage-focus' : ''}
         disabled={controller.phase === 'opening'}
         title={title}

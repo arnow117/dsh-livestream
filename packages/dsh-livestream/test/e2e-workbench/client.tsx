@@ -15,7 +15,8 @@ const context = {
       return () => {};
     },
   },
-  workspaces: { list: { getSnapshot: () => ({ items: [] }) } },
+  // FEAT-023：直播台的开始动作要一个工作区标识才能创建会话（宿主按它核对工作区存在）
+  workspaces: { list: { getSnapshot: () => ({ items: [{ workspaceId: 'synthetic-workspace' }] }) } },
   uiWorkspace: { openSession() {} },
   sessions: { create: async () => '', using: async (_a: unknown, _b: unknown, fn: (value: unknown) => unknown) => fn({ ready: Promise.resolve({ session: { rename: async () => {} } }) }) },
   remote: { agentPresets: { select: async () => ({ ok: true }) } },

@@ -29,7 +29,7 @@ import { isAgentEntryStarted } from './agentHealth';
 /** 宿主没有装载直播预设时给主人的话：说清事实与可做的动作，不回显内部组成。 */
 const PRESET_UNAVAILABLE_MESSAGE = '宿主没有装载直播预设（安装件缺少宿主依赖或预设未就绪）：请重新安装或重新加载工作台后重试';
 import type { SessionCreateRecord, SessionPlatformTarget } from './workbenchJournal';
-import { resolveQueryCredential } from './queryCredential';
+import { bumpQueryCredentialGeneration, resolveQueryCredential } from './queryCredential';
 import { queryTurns, type QueryTurn } from './queryTurns';
 /**
  * dsh-livestream 根插件（宿主端）：开舞台服务器，给控制台（网页端 client.tsx）用的路由。
@@ -485,9 +485,13 @@ export function apply(ctx: HostContext): void {
       await credentials.set(name, value);
     };
     const offReference = ctx.on?.('credentials/reference-updated', (ref: string) => {
+      bumpQueryCredentialGeneration();
       if (ref === 'GLM_CODING_PLAN_API_KEY') queryTurns.invalidateAll();
     });
-    const offRecord = ctx.on?.('credentials/record-updated', () => queryTurns.invalidateAll());
+    const offRecord = ctx.on?.('credentials/record-updated', () => {
+      bumpQueryCredentialGeneration();
+      queryTurns.invalidateAll();
+    });
     hooks.secret = secret;
     hooks.setSecret = setSecret;
     return () => {
@@ -599,20 +603,20 @@ export function apply(ctx: HostContext): void {
 
   // Never expose the legacy catalog when binding cannot be established. Recheck
   // after pagination so a late A response cannot be used after switching to B.
-  type ProductPlan = { key: string; ids: string[]; currentId: string | null };
+  type ProductPlan = { key: string; storeId?: string; ids: string[]; currentId: string | null };
   let plannedProducts: ProductPlan | null = null;
   let latestCreatedSession: string | null = null;
   const planKey = (catalog: { status: string; bindingId?: string; bindingRevision?: number }) =>
     catalog.status === 'local' ? 'local' : catalog.status === 'bound' ? `${catalog.bindingId}:${catalog.bindingRevision}` : null;
-  const selectedPlan = (catalog: { status: string; bindingId?: string; bindingRevision?: number }) => {
+  const selectedPlan = (catalog: { status: string; storeId?: string; bindingId?: string; bindingRevision?: number }) => {
     const key = planKey(catalog);
     if (!key) return { ids: [] as string[], currentId: null as string | null };
     if (show.isOnAir && activeOperations?.sessionId === show.currentSession) {
       const expected = snapshotForSession(activeOperations.sessionId)?.storeBinding;
-      if ((key === 'local' && expected) || (key !== 'local' && (!expected || `${expected.bindingId}:${expected.bindingRevision}` !== key))) return { ids: [] as string[], currentId: null as string | null };
+      if ((key === 'local' && expected) || (key !== 'local' && (!expected || expected.storeId !== catalog.storeId || `${expected.bindingId}:${expected.bindingRevision}` !== key))) return { ids: [] as string[], currentId: null as string | null };
       return { ids: activeOperations.productIds ?? (activeOperations.productId ? [activeOperations.productId] : []), currentId: activeOperations.productId };
     }
-    return plannedProducts?.key === key ? { ids: plannedProducts.ids, currentId: plannedProducts.currentId } : { ids: [] as string[], currentId: null as string | null };
+    return plannedProducts?.key === key && plannedProducts.storeId === catalog.storeId ? { ids: plannedProducts.ids, currentId: plannedProducts.currentId } : { ids: [] as string[], currentId: null as string | null };
   };
   const nativeSessionView = () => {
     const sessionId = (show.isOnAir ? show.currentSession : null) ?? latestCreatedSession;
@@ -660,9 +664,10 @@ export function apply(ctx: HostContext): void {
         const result = await ownerOperations();
         let roles: 'available' | 'unavailable' = 'unavailable';
         if (result.catalog.status === 'bound') {
-          try { await storeChannel.skills(); roles = 'available'; } catch { /* unavailable */ }
+          const before = await storeChannel.binding();
+          if (before.status === 'bound') { try { await storeChannel.skills(before); roles = 'available'; } catch { /* unavailable */ } }
           const actual = await storeChannel.binding();
-          if (actual.status !== 'bound' || actual.bindingId !== result.catalog.bindingId || actual.bindingRevision !== result.catalog.bindingRevision) return json({ ok: true, operations: { ...result.operations, products: { revision: 0, items: [] } }, catalog: { status: 'unavailable' }, active: activeOperations ? { ...activeOperations, productId: null, productIds: [] } : activeOperations, selectionAvailable: false, plan: { ids: [], currentId: null }, sessionContext: sessionContextStateView(), nativeSession: nativeSessionView(), roles: { status: 'unavailable', greetingAvailable: false, salesAvailable: false, greetingLoaded: false, salesLoaded: false }, voice: voice(), registration: registrationState() });
+          if (before.status !== 'bound' || !sameStoreBinding(before, actual) || before.storeId !== result.catalog.storeId || before.bindingId !== result.catalog.bindingId || before.bindingRevision !== result.catalog.bindingRevision) return json({ ok: true, operations: { ...result.operations, products: { revision: 0, items: [] } }, catalog: { status: 'unavailable' }, active: activeOperations ? { ...activeOperations, productId: null, productIds: [] } : activeOperations, selectionAvailable: false, plan: { ids: [], currentId: null }, sessionContext: sessionContextStateView(), nativeSession: nativeSessionView(), roles: { status: 'unavailable', greetingAvailable: false, salesAvailable: false, greetingLoaded: false, salesLoaded: false }, voice: voice(), registration: registrationState() });
         }
         const active = activeOperations;
         const sessionBinding = active && snapshotForSession(active.sessionId)?.storeBinding;
@@ -673,10 +678,11 @@ export function apply(ctx: HostContext): void {
         const native = nativeSessionView();
         const skillSession = native.status !== 'none' ? native.sessionId : null;
         const skillBinding = skillSession ? snapshotForSession(skillSession)?.storeBinding : null;
-        const skillMatches = result.catalog.status === 'bound' && !!skillBinding && skillBinding.bindingId === result.catalog.bindingId && skillBinding.bindingRevision === result.catalog.bindingRevision;
+        const skillMatches = result.catalog.status === 'bound' && !!skillBinding && skillBinding.storeId === result.catalog.storeId && skillBinding.bindingId === result.catalog.bindingId && skillBinding.bindingRevision === result.catalog.bindingRevision;
         const tools = skillSession && skillMatches ? sessionTools.storeRoles?.(skillSession) : undefined;
-        const greetingAvailable = roles === 'available' && (!skillSession || tools?.greeting === true);
-        const salesAvailable = roles === 'available' && (!skillSession || tools?.sales === true);
+        if (skillSession) roles = skillMatches && !!tools?.greeting && !!tools?.sales ? 'available' : 'unavailable';
+        const greetingAvailable = skillSession ? !!skillMatches && tools?.greeting === true : roles === 'available';
+        const salesAvailable = skillSession ? !!skillMatches && tools?.sales === true : roles === 'available';
         return json({ ok: true, ...result, voice: voice(), active: active && !selectionAvailable ? { ...active, productId: null } : active, selectionAvailable,
           plan: selectedPlan(result.catalog), nativeSession: native, sessionContext: sessionContextStateView(),
           roles: { status: roles, greetingAvailable, salesAvailable,
@@ -695,15 +701,15 @@ export function apply(ctx: HostContext): void {
         if (storeChannel.configured) {
           const binding = await storeChannel.binding();
           const latestKey = binding.status === 'unbound' ? 'local' : binding.status === 'bound' ? `${binding.bindingId}:${binding.bindingRevision}` : null;
-          if (latestKey !== key) return fail('门店已变化，请重新读取', 409);
+          if (latestKey !== key || (binding.status === 'bound' && result.catalog.status === 'bound' && binding.storeId !== result.catalog.storeId)) return fail('门店已变化，请重新读取', 409);
         }
         if (show.isOnAir) {
           const active = activeOperations;
           const expected = active && snapshotForSession(active.sessionId)?.storeBinding;
-          if (!active || active.sessionId !== show.currentSession || (key === 'local' ? !!expected : !expected || `${expected.bindingId}:${expected.bindingRevision}` !== key)) return fail('门店或场次已变化，请新开会话', 409);
+          if (!active || active.sessionId !== show.currentSession || (key === 'local' ? !!expected : !expected || result.catalog.status !== 'bound' || expected.storeId !== result.catalog.storeId || `${expected.bindingId}:${expected.bindingRevision}` !== key)) return fail('门店或场次已变化，请新开会话', 409);
           setActiveOperations({ ...active, productIds: choice.ids as string[], productId: choice.currentId as string | null });
         } else {
-          plannedProducts = { key, ids: choice.ids as string[], currentId: choice.currentId as string | null };
+          plannedProducts = { key, ...(result.catalog.status === 'bound' ? { storeId: result.catalog.storeId } : {}), ids: choice.ids as string[], currentId: choice.currentId as string | null };
         }
         return json({ ok: true, ...result, active: activeOperations, plan: selectedPlan(result.catalog) });
       }
@@ -2049,9 +2055,7 @@ export function apply(ctx: HostContext): void {
     if (storeChannel.configured) {
       const current = await storeChannel.binding();
       const expected = snapshotForSession(sessionId)?.storeBinding;
-      if (expected && (current.status !== 'bound' || current.endpointId !== expected.endpointId || current.storeId !== expected.storeId
-        || current.bindingId !== expected.bindingId || current.bindingRevision !== expected.bindingRevision
-        || current.skillBundleVersion !== expected.skillBundleVersion)) {
+      if (expected && !sameStoreBinding(expected, current)) {
         return fail('店铺绑定不可用或已变化，请新开会话，或下播后重开', 409);
       }
       if (current.status !== 'unbound' && (!expected || !storeSessionControl.isLightActive(sessionId, expected))) return fail('店铺绑定不可用或已变化，请新开会话', 409);
@@ -2074,8 +2078,8 @@ export function apply(ctx: HostContext): void {
         const current = await ownerOperations();
         const expected = snapshotForSession(sessionId)?.storeBinding;
         const key = planKey(current.catalog);
-        if (key === null || (key === 'local' ? !!expected : !expected || `${expected.bindingId}:${expected.bindingRevision}` !== key)) return fail('门店已变化，请新开会话', 409);
-        if (plannedProducts?.key === key) {
+        if (key === null || (key === 'local' ? !!expected : !expected || current.catalog.status !== 'bound' || expected.storeId !== current.catalog.storeId || `${expected.bindingId}:${expected.bindingRevision}` !== key)) return fail('门店已变化，请新开会话', 409);
+        if (plannedProducts?.key === key && plannedProducts.storeId === (current.catalog.status === 'bound' ? current.catalog.storeId : undefined)) {
           const ids = plannedProducts.ids.filter((id) => current.operations.products.items.some((item) => item.id === id));
           plan = { ids, currentId: plannedProducts.currentId && ids.includes(plannedProducts.currentId) ? plannedProducts.currentId : null };
         }

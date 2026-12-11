@@ -273,6 +273,7 @@ interface PendingOwned {
   id: string;
   version: number;
   started: boolean;
+  stopOnInvalidate: boolean;
   revoked: boolean;
   player: HTMLAudioElement | null;
   timer: ReturnType<typeof setTimeout> | null;
@@ -298,9 +299,13 @@ export function registerLocalStageInvalidate(handler: () => void): void {
 
 function revokeOwned(owner?: StageOutputOwner): void {
   const pending = pendingOwned;
-  if (!pending || pending.started || (owner && (owner.epoch !== pending.owner.epoch || owner.turn !== pending.owner.turn))) return;
+  if (!pending || (pending.started && !pending.stopOnInvalidate) || (owner && (owner.epoch !== pending.owner.epoch || owner.turn !== pending.owner.turn))) return;
   pending.revoked = true;
-  pending.player?.pause();
+  if (pending.player) {
+    pending.player.onplaying = null; pending.player.onended = null; pending.player.onerror = null; pending.player.onloadedmetadata = null;
+    pending.player.pause();
+    if (audio === pending.player) { audio = null; audioLine = null; }
+  }
   if (pending.timer) clearTimeout(pending.timer);
   pendingClick = null;
   update((s) => ({ ...s, line: s.line?.id === pending.id ? null : s.line, needsClick: false }));
@@ -313,7 +318,7 @@ function onOwnedSay(event: Extract<StageEvent, { type: 'say' }> & { owner: Stage
   audio?.pause();
   const pending: PendingOwned = {
     owner: event.owner, id: event.id, version: connectionVersion,
-    started: false, revoked: false, player: null, timer: null,
+    started: false, stopOnInvalidate: event.stopOnInvalidate === true, revoked: false, player: null, timer: null,
   };
   pendingOwned = pending;
   const valid = () => !pending.revoked && pending.version === connectionVersion && outputEpoch === pending.owner.epoch;
@@ -349,6 +354,7 @@ function onOwnedSay(event: Extract<StageEvent, { type: 'say' }> & { owner: Stage
     begin(Number.isFinite(player.duration) ? player.duration * 1000 : event.estimateMs);
   };
   player.onended = () => {
+    if (pending.stopOnInvalidate && !valid()) return;
     if (pending.started || valid()) endLine(event.id, pending.started && valid());
     if (pendingOwned === pending) pendingOwned = null;
   };
@@ -752,6 +758,7 @@ function handle(event: StageEvent): void {
       return revokeOwned(event.owner);
     case 'say':
       if (event.owner && (!outputEpoch || event.owner.epoch !== outputEpoch)) return;
+      if (event.stopOnInvalidate && event.owner && managedInvalidTurns.has(managedKey(event.owner))) return;
       if (!event.owner) update((s) => term(s, event.speaker ? 'guest' : 'say', `${event.speaker ? `${event.speaker}：` : ''}${MOOD_TEXT[event.mood] ? `（${MOOD_TEXT[event.mood]}）` : ''}${short(event.text, 26)}`));
       return onSay(event);
     case 'brain': return onBrain(event);

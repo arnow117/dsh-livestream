@@ -705,22 +705,27 @@ async function publishLink(path, target) {
   try { await symlink(target, temp); await rename(temp, path); await syncDirectory(dirname(path)); }
   finally { await rm(temp, { force: true }); }
 }
+/**
+ * 版本身份绑定：发布标记、内容清单摘要和目录位置三者一致才算受管版本。
+ * 受管版本的身份由此确定；运行资产（浏览器签名、语音运行时）是另一层核对。
+ */
+async function verifyVersionIdentity(root, base, manifest) {
+  if (root === base) return { marker: null, contents: null, targetManifest: manifest };
+  const marker = JSON.parse(await readFile(join(root, '.publication-ready.json'), 'utf8'));
+  const contents = await readFile(join(root, '.contents-manifest.json'));
+  if (digest(contents) !== marker.identity || root !== join(base, 'versions', marker.identity)) throw new Error('版本身份不符');
+  const parsed = JSON.parse(contents);
+  const assets = await readFile(join(root, '.assets.json'));
+  if (digest(assets) !== parsed.files?.['assets.json']) throw new Error('版本资产清单身份不符');
+  const targetManifest = JSON.parse(assets);
+  if (targetManifest.contract !== manifest.contract) throw new Error('目标版本契约不兼容');
+  return { marker, contents: parsed, targetManifest };
+}
 async function verifyVersion(root, base, manifest, allowLegacySeal = false) {
   // The installed candidate carries its own manifest, bound to the original
   // package identity. Rollback must never validate an older version against
   // whatever happens to be in the currently running installer.
-  let targetManifest = manifest;
-  let targetContents;
-  if (root !== base) {
-    const marker = JSON.parse(await readFile(join(root, '.publication-ready.json'), 'utf8'));
-    const contents = await readFile(join(root, '.contents-manifest.json'));
-    if (digest(contents) !== marker.identity || root !== join(base, 'versions', marker.identity)) throw new Error('版本身份不符');
-    targetContents = JSON.parse(contents);
-    const assets = await readFile(join(root, '.assets.json'));
-    if (digest(assets) !== targetContents.files?.['assets.json']) throw new Error('版本资产清单身份不符');
-    targetManifest = JSON.parse(assets);
-    if (targetManifest.contract !== manifest.contract) throw new Error('目标版本契约不兼容');
-  }
+  const { marker, contents: targetContents, targetManifest } = await verifyVersionIdentity(root, base, manifest);
   const data = JSON.parse(await readFile(join(root, 'workbench.json'), 'utf8'));
   if (data.schemaVersion !== 1 || data.root !== root || data.contract !== targetManifest.contract ||
       data.voice?.version !== targetManifest.components.find((c) => c.id === 'voice-cli')?.version ||
@@ -747,7 +752,6 @@ async function verifyVersion(root, base, manifest, allowLegacySeal = false) {
   const listed = JSON.parse((await run(join(root, data.voice.cli), ['models', 'list', '--data-dir', voice, '--json'], { maxBuffer: 32 * 1024 * 1024 })).stdout);
   if (!(listed.installed ?? []).some((entry) => entry.id === 'voxcpm2-q8')) throw new Error('旧版 q8 登记不可验证');
   if (root !== base) {
-    const marker = JSON.parse(await readFile(join(root, '.publication-ready.json'), 'utf8'));
     const files = targetContents.files;
     const actual = [...(await listFiles(join(root, 'plugin'))).map((x) => `plugin/${x}`), ...(await listFiles(join(root, 'vendor'))).map((x) => `vendor/${x}`)].sort();
     const expected = Object.keys(files).filter((x) => x.startsWith('plugin/') || x.startsWith('vendor/')).sort();
@@ -848,6 +852,13 @@ async function main() {
     const current = join(base, 'current');
     const previous = join(base, 'previous');
     let active = baseExists ? await linkTarget(current) : null;
+    const resolveTarget = (target) => {
+      if (target === '.') return base;
+      if (!/^versions\/[a-f0-9]{64}$/.test(target ?? '')) throw new Error('版本链接归属不可验证');
+      return join(base, target);
+    };
+    // 当前受管版本的插件目录。只有受管版本目录有对应目录，旧格式（'.'）没有。
+    const managedPlugin = active !== null && /^versions\/[a-f0-9]{64}$/.test(active) ? join(resolveTarget(active), 'plugin') : null;
     const profile = join(args.harnessRoot, '.dsh', 'profiles', args.profile);
     const profileFile = join(profile, 'package.json');
     let dependency = null;
@@ -856,14 +867,27 @@ async function main() {
     const legacyLink = `link:${join(base, 'plugin')}`;
     if (active !== null && dependency !== stableLink && !(active === '.' && dependency === legacyLink) && dependency !== null) throw new Error('profile 入口归属不匹配，保留原配置');
     if (active === null && dependency && dependency !== legacyLink) throw new Error('profile 已有其他插件入口，保留原配置');
+    let profilePlugin = null;
+    let restoreStableEntry = false;
     if (dependency) {
-      const installed = join(profile, 'node_modules', 'dsh-livestream');
-      if (resolve(dirname(installed), await readlink(installed)) !== dependency.slice('link:'.length)) throw new Error('profile 实际插件链接归属不匹配');
+      profilePlugin = join(profile, 'node_modules', 'dsh-livestream');
+      const declared = dependency.slice('link:'.length);
+      const actual = resolve(dirname(profilePlugin), await readlink(profilePlugin));
+      if (actual !== declared) {
+        // 声明是稳定入口、实际链接精确落在当前受管版本上时，在当前版本完整校验后
+        // 把入口恢复成稳定入口，
+        // profile 之后跟着 current 换链加载当前选定版本。其余偏离（未知路径、旧版本、
+        // 工作台外路径）一律保留原配置，旧格式契约不变。
+        if (dependency !== stableLink || managedPlugin === null || actual !== managedPlugin) throw new Error('profile 实际插件链接归属不匹配');
+        restoreStableEntry = true;
+      }
     }
-    const resolveTarget = (target) => {
-      if (target === '.') return base;
-      if (!/^versions\/[a-f0-9]{64}$/.test(target ?? '')) throw new Error('版本链接归属不可验证');
-      return join(base, target);
+    // 换链之后 profile 必须实际加载当前选定版本：入口解析到的插件目录要和
+    // current 指向的版本一致。
+    const assertProfileFollowsCurrent = async () => {
+      const loaded = await realpath(profilePlugin);
+      const selected = await realpath(join(current, 'plugin'));
+      if (loaded !== selected) throw new Error('profile 实际加载的插件版本与当前选定版本不符');
     };
     let old = null;
     if (active !== null) old = await verifyVersion(resolveTarget(active), base, manifest);
@@ -873,10 +897,14 @@ async function main() {
     } else if (baseExists && !await exists(join(base, '.publication-owner'))) {
       throw new Error('已有工作台目录归属不可验证，保留原目录');
     }
+    if (restoreStableEntry) {
+      await publishLink(profilePlugin, relative(dirname(profilePlugin), join(current, 'plugin')));
+    }
     const recovered = baseExists ? await recoverActivation(base, current, previous,
       (target) => verifyVersion(resolveTarget(target), base, manifest)) : null;
     if (args.rollback) {
       if (recovered?.kind === 'rollback' && recovered.committed) {
+        if (restoreStableEntry) await assertProfileFollowsCurrent();
         console.log(JSON.stringify({ rolledBack: true, recovered: true, current: recovered.to, previous: recovered.from }));
         return;
       }
@@ -899,6 +927,7 @@ async function main() {
       await writePeerBindings(targetRoot, restoredPeers);
       await journalCheck(args);
       await rotateActivation(base, current, previous, active, target, 'rollback');
+      if (restoreStableEntry) await assertProfileFollowsCurrent();
       console.log(JSON.stringify({
         rolledBack: true, current: target, previous: active,
         hostPeers: restoredPeers.map((peer) => `${peer.name}@${peer.version}`),
@@ -968,6 +997,7 @@ async function main() {
     if (active !== `versions/${identity}`) {
       await rotateActivation(base, current, previous, active, 'versions/' + identity, 'install');
     }
+    if (restoreStableEntry) await assertProfileFollowsCurrent();
     console.log(JSON.stringify({
       installed: true, harnessLinked: true, identity, installRoot: finalRoot, pluginRoot: join(current, 'plugin'),
       hostPeers: installReceipt.hostPeers.map((peer) => `${peer.name}@${peer.version}`),

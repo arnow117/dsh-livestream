@@ -3,7 +3,7 @@
  * 紧邻「主题」卡片放在 dl-monitor 内。设备启停、选择麦克风、本机监听、全部停止和
  * 本地试播都从直播台发起；独立舞台窗口负责出画、出声与浏览器设备授权。
  * 入口整合后连接状态与打开句柄由预览旁的唯一控制器持有（useLocalStageController），
- * 这里只复用其连接状态；打开入口统一在预览旁「打开舞台」，卡片不再有第二个打开按钮。
+ * 这里只复用其连接状态；卡片可将焦点移到预览旁的唯一「打开舞台」入口。
  * 命令带 expectedRevision 做乐观并发。
  */
 import React, { useEffect, useRef, useState } from 'react';
@@ -14,7 +14,7 @@ const DEVICE_TEXT: Record<string, string> = { off: '未开始', starting: '等�
 const MONITOR_TEXT: Record<string, string> = { off: '关闭', 'needs-audio-unlock': '等舞台解锁', on: '已开启', error: '错误' };
 const TRIAL_TEXT: Record<LocalStageTrialState, string> = { idle: '未开始', loading: '加载中', video: '视频示例播放中', game: '游戏示例播放中', error: '失败' };
 
-export function LocalStagePanel({ controller, onAir }: { controller: LocalStageController; onAir: boolean }) {
+export function LocalStagePanel({ controller, onAir, stageAvailable }: { controller: LocalStageController; onAir: boolean; stageAvailable: boolean }) {
   const state = controller.state;
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -25,7 +25,11 @@ export function LocalStagePanel({ controller, onAir }: { controller: LocalStageC
     return (
       <>
         <Style />
-        <section className="dls-card" aria-label="本机音视频"><p className="dls-hint">正在读取本机音视频状态…</p></section>
+        <section className="dls-card" aria-label="本机音视频">
+          {controller.stateError
+            ? <p className="dls-error" role="alert">读取本机音视频状态失败：{controller.stateError}。正在重试…</p>
+            : <p className="dls-hint">正在读取本机音视频状态…</p>}
+        </section>
       </>
     );
   }
@@ -95,8 +99,13 @@ export function LocalStagePanel({ controller, onAir }: { controller: LocalStageC
           <h3>本机音视频</h3>
           <em className={bound ? 'dls-bound' : 'dls-unbound'}>{bound ? '可控舞台已连接' : '未连接可控舞台'}</em>
         </div>
-        {/* 未绑定的原因与打开指引（唯一入口在预览旁「打开舞台」，这里只复用连接状态） */}
-        {!bound && <p className="dls-hint">{state.reason ?? '未连接可控舞台：点上方预览旁的「打开舞台」。'}</p>}
+        {!bound && (stageAvailable
+          ? <button className="dls-locate" type="button" onClick={() => {
+            const entry = document.getElementById('local-stage-entry');
+            entry?.scrollIntoView({ block: 'center' });
+            entry?.focus({ preventScroll: true });
+          }}>前往打开舞台</button>
+          : <p className="dls-hint">舞台地址暂不可用，请检查连接后重试。</p>)}
         {bound && !state.ready && <p className="dls-hint" role="status">舞台窗口连接中：等它回一次状态后即可操作（设备与试播暂时不可用）…</p>}
         {bound && (
           <>
@@ -154,7 +163,7 @@ export function LocalStagePanel({ controller, onAir }: { controller: LocalStageC
         <div className="dls-head"><h3>本地试播</h3></div>
         {trialControls}
         <p className="dls-hint">这里用本地示例检查布局；实际窗口游戏由 OBS 捕获游戏窗口并合成。试播在独立舞台窗口进行，只有未开播时可用。</p>
-        {!bound && <p className="dls-hint">先点上方预览旁的「打开舞台」连接可控舞台。</p>}
+        {!bound && <p className="dls-hint">连接可控舞台后可试播。</p>}
         {onAir && <p className="dls-hint">开播后不能试播。</p>}
       </section>
     </>
@@ -181,6 +190,7 @@ function Style() {
 .dls-hint{font-size:12px;opacity:.75;margin:0}
 .dls-monitor{border:0;padding:0}
 .dls-card button{cursor:pointer}
+.dls-card .dls-locate{justify-self:start}
 .dls-card button:disabled{cursor:not-allowed;opacity:.55}
     `}</style>
   );

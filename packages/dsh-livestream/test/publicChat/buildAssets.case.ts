@@ -22,6 +22,8 @@ describe('packaged public-chat build inputs', () => {
         });
         fs.copyFileSync(resolve('build.mjs'), join(root, 'build.mjs'));
         fs.copyFileSync(resolve('build-output.mjs'), join(root, 'build-output.mjs'));
+        fs.copyFileSync(resolve('build-sourcemap.mjs'), join(root, 'build-sourcemap.mjs'));
+        fs.cpSync(resolve('src/store-host'), join(root, 'src/store-host'), { recursive: true });
         const native = join(root, 'output/nativeCli');
         fs.mkdirSync(join(root, 'output'));
         fs.mkdirSync(native, { mode: 0o500 });
@@ -54,6 +56,7 @@ describe('packaged public-chat build inputs', () => {
         expect(failure).toContain(scenario === 'new-dependency' ? 'public chat source closure changed' :
           scenario === 'symlink' ? 'public chat asset path is not canonical' :
           scenario === 'fifo' ? 'public chat asset is not a regular file' : 'ENOENT');
+        if (scenario === 'missing') expect(failure).toContain(asset);
         expect(fs.readFileSync(sentinel, 'utf8')).toBe('unchanged');
         expect(fs.statSync(native).mode & 0o7777).toBe(0o500);
       } finally {

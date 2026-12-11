@@ -434,16 +434,20 @@ describe('T001 candidate safety diagnostics', () => {
     const dir = temp();
     try {
       const file = join(dir, 'workbench-journal.json');
-      const legacy = { schemaVersion: 1, records: [], futureField: { preserve: true } };
+      const legacySession = { preparationId: 'old-preparation', sessionId: 'old-native-id', workspaceId: 'workspace',
+        preset: 'dsh-livestream-douyin', managed: false, state: 'settled', result: 'created' };
+      const legacy = { schemaVersion: 1, records: [], futureField: { preserve: true }, sessionCreates: [legacySession] };
       writeFileSync(file, JSON.stringify(legacy));
       const journal = new WorkbenchJournal(dir);
-      const request = { preparationId: 'preparation', sessionId: 'native-id', workspaceId: 'workspace', preset: 'dsh-livestream-douyin', managed: false, state: 'running' as const, result: null };
+      const request = { preparationId: 'preparation', sessionId: 'native-id', workspaceId: null,
+        requestedWorkspaceId: 'workspace', replaceSessionId: 'old-native-id', cwd: dir, preset: 'dsh-livestream-douyin',
+        managed: true, state: 'running' as const, result: null };
       journal.saveSessionCreate(request);
       const restarted = new WorkbenchJournal(dir);
-      expect(restarted.sessionCreates()).toEqual([request]);
-      expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject(legacy);
+      expect(restarted.sessionCreates()).toEqual([request, legacySession]);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ futureField: legacy.futureField });
       restarted.saveSessionCreate({ ...request, state: 'unknown' });
-      expect(new WorkbenchJournal(dir).sessionCreates()).toMatchObject([{ sessionId: 'native-id', state: 'unknown' }]);
+      expect(new WorkbenchJournal(dir).sessionCreates()).toEqual([{ ...request, state: 'unknown' }, legacySession]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   it('keeps invalid session records out of memory and preserves the original journal', () => {
@@ -600,7 +604,8 @@ describe('T001 candidate safety diagnostics', () => {
       const ready = workbench.verifyStart();
       expect(ready.ok).toBe(true);
       if (!ready.ok) throw new Error(ready.error);
-      expect(workbench.bindSession(ready.operationId, 'session1')).toBe(true);
+      expect(workbench.bindSession(ready.operationId, 'session1', 'workspace1')).toBe(true);
+      expect(workbench.verifiedSessionBinding('session1')).toEqual({ operationId: ready.operationId, workspaceId: 'workspace1' });
       expect(workbench.verifySession('session1')).toBe(true);
       expect(workbench.verifySession('other')).toBe(false);
       // 弹幕侧变化（订阅断开、房间控制换代、采集实例更换）不使场次失效

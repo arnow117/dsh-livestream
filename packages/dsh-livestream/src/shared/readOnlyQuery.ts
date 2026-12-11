@@ -22,6 +22,10 @@ export interface QueryResult {
   evidenceText: string;
   sources: QuerySource[];
   limitation?: string;
+  /** Numeric values from the weather parser, independent of display prose. */
+  weatherTemperatures?:
+    | { kind: 'observed'; at: string; celsius: number }
+    | { kind: 'forecast'; date: string; celsius: number[] };
 }
 
 export interface QuerySettings {
@@ -39,6 +43,15 @@ export function mergeQuerySettings(current: QuerySettings | undefined, patch: un
     weather: values.weather as boolean | undefined ?? current?.weather ?? false,
     publicSearch: values.publicSearch as boolean | undefined ?? current?.publicSearch ?? false,
   };
+}
+
+/**
+ * 逐次外发前的授权接缝（第四轮复审 r4-two-requests）：天气源的每个独立外发（geo=地理编码、
+ * current=观测、forecast=预报）在实际 fetch 前回调；返回 false 时该次外发不发生。
+ * 命中缓存的响应不外发、也不回调。回调方保证的边界由调用方（executeQuery）声明。
+ */
+export interface WeatherQueryContext {
+  authorizeRequest?: (kind: 'geo' | 'current' | 'forecast', signal: AbortSignal) => Promise<boolean>;
 }
 
 /**

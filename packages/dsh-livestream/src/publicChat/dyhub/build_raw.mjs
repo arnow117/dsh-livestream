@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { open, readFile, readdir, realpath, lstat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build, version as esbuildVersion } from 'esbuild';
+import { pathToFileURL } from 'node:url';
 
 const sourceDir = dirname(fileURLToPath(import.meta.url));
 const packageRoot = resolve(sourceDir, '../../..');
@@ -12,10 +12,10 @@ const exportDigest = '832cbc54ed74bbe3b4467ee39aafbd3000ac9d089529ef7b8ae35cb3a4
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 
 function argumentsFrom(argv) {
-  if (argv.length !== 8 || argv[0] !== '--fixed-d' || argv[2] !== '--export-sha256' || argv[4] !== '--output' || argv[6] !== '--manifest') {
+  if (![8, 10].includes(argv.length) || argv[0] !== '--fixed-d' || argv[2] !== '--export-sha256' || argv[4] !== '--output' || argv[6] !== '--manifest' || (argv.length === 10 && (argv[8] !== '--esbuild-entry' || !argv[9]))) {
     throw new Error('expected --fixed-d, --export-sha256, --output and --manifest');
   }
-  return { fixed: argv[1], exportSha256: argv[3], output: argv[5], manifest: argv[7] };
+  return { fixed: argv[1], exportSha256: argv[3], output: argv[5], manifest: argv[7], esbuildEntry: argv[9] };
 }
 
 async function checkOutput(path) {
@@ -52,6 +52,8 @@ async function writeExclusive(path, bytes) {
 
 async function main() {
   const args = argumentsFrom(process.argv.slice(2));
+  if (args.esbuildEntry && (!isAbsolute(args.esbuildEntry) || resolve(args.esbuildEntry) !== args.esbuildEntry || await realpath(args.esbuildEntry) !== args.esbuildEntry)) throw new Error('unsafe esbuild entry');
+  const { build, version: esbuildVersion } = await import(args.esbuildEntry ? pathToFileURL(args.esbuildEntry).href : 'esbuild');
   if (!isAbsolute(args.fixed) || resolve(args.fixed) !== args.fixed || await realpath(args.fixed) !== args.fixed) throw new Error('unsafe fixed export');
   await checkOutput(args.output);
   await checkOutput(args.manifest);

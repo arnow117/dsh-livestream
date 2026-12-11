@@ -29,7 +29,7 @@ assert.deepEqual(connection.admit(info), { rejection: 401 });
 assert.deepEqual(connection.admit({ fixtureOwner: true, headers: { ...info.headers, origin: 'https://example.invalid' } }), { rejection: 403 });
 const owner = connection.admit({ ...info, fixtureOwner: true }).peer;
 const guest = connection.createPeer({ principal: { kind: 'guest' } });
-const request = () => new Request('http://127.0.0.1:49123/api/dsh-livestream/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workspaceId: 'fixture' }) });
+const request = () => new Request('http://127.0.0.1:49123/api/dsh-livestream/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workspaceId: 'fixture', intent: 'rehearsal' }) });
 try {
   assert.equal((await handler.fetch(request(), guest)).status, 403);
   assert.equal(calls, 0); assert.equal(creates, 0);

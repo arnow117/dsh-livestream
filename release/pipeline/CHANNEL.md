@@ -4,7 +4,7 @@
 
 | 渠道 | 含义 | 交付形式 |
 |---|---|---|
-| `alpha` | 公开试用，收反馈用 | 本仓库 GitHub Pre-release（tag `alpha-20261129-r2`）：归档 + `SHA256SUMS` + `release.json` + 发布说明 |
+| `alpha` | 公开试用，收反馈用 | 本仓库 GitHub Pre-release（tag `alpha-20261211-feat026`）：归档 + `SHA256SUMS` + `release.json` + 发布说明 |
 | `stable` | 正式版 | 与 alpha 完全相同的归档字节，换渠道登记 |
 
 渠道不是代码分支，也不改插件字节：`stable` 记录的 `archiveSha256` 与

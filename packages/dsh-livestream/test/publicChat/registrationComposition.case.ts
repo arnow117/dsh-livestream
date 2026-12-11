@@ -4,14 +4,16 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 
 // Exercise a configured policy only in this composition; the public policy is tested separately.
 vi.mock('../../src/publicChat/httpHelper/registration_policy.json', async () => ({
-  default: (await import('./fixtures/registration-policy.json')).default,
+  default: process.env.DSH_PRIVATE_TRIAL_POLICY_FILE
+    ? JSON.parse((await import('node:fs')).readFileSync(process.env.DSH_PRIVATE_TRIAL_POLICY_FILE, 'utf8'))
+    : (await import('./fixtures/registration-policy.json')).default,
 }));
 import { PublicChatSendController } from '../../src/publicChat/controller';
 import { FrozenPublicChatOperationJournal } from '../../src/publicChat/frozenJournal';
@@ -158,26 +160,42 @@ describe('registration composition with Go test fixture', () => {
     const bundle = process.env.DSH_SENDER_FIXTURE_BUNDLE;
     const testRoot = process.env.DSH_HOME;
     if (!binary || !qr || !bundle || !testRoot) throw new Error('task-owned fixture paths required');
-    const { decodeFixedRaw } = await import(/* @vite-ignore */ pathToFileURL(bundle).href) as { decodeFixedRaw: (message: unknown) => any };
+    const privateDeployment = process.env.DSH_PRIVATE_TRIAL_BUILD_DEPLOYMENT;
+    const privateLoader = process.env.DSH_PRIVATE_TRIAL_LOADER;
+    const loaded = privateDeployment && privateLoader
+      ? await (await import(/* @vite-ignore */ pathToFileURL(privateLoader).href)).loadVerifiedSender(privateDeployment)
+      : await import(/* @vite-ignore */ pathToFileURL(bundle).href);
+    const { decodeFixedRaw } = loaded as { decodeFixedRaw: (message: unknown) => any };
+    const Runtime = (privateDeployment ? loaded.FrozenSenderRuntime : FrozenSenderRuntime) as typeof FrozenSenderRuntime;
+    const Service = (privateDeployment ? loaded.SenderService : SenderService) as typeof SenderService;
     const directory = mkdtempSync(join(testRoot, 'registration-composition-'));
     const countPath = join(directory, 'chat-count.json');
-    const deployment = { ...REGISTRATION_DEPLOYMENT, roomId: '12345', buildDigest: 'a'.repeat(64), instanceId: 'fixture-instance',
+    const deployment = { ...REGISTRATION_DEPLOYMENT, roomId: '12345', buildDigest: privateDeployment ? loaded.buildDigest : 'a'.repeat(64), instanceId: 'fixture-instance',
       accountRecordId: 'fixture-account', expectedPrincipalUid: null as string | null };
     let coordinator: RegistrationReplyCoordinator | null = null;
     let runtime!: FrozenSenderRuntime;
-    runtime = new FrozenSenderRuntime({ deployment, decodeRaw: decodeFixedRaw,
+    runtime = new Runtime({ deployment, ...(privateDeployment ? {} : { decodeRaw: decodeFixedRaw }),
       onInvalidated: () => {},
       onRawObserved: (observation) => coordinator?.observed(observation),
       launch: async () => {
+        let deploymentFd: number | undefined;
+        if (privateDeployment) {
+          const file = join(directory, 'synthetic-helper-deployment.json');
+          writeFileSync(file, JSON.stringify({ schemaVersion: 2, transportKind: 'session_http', buildDigest: deployment.buildDigest,
+            instanceId: deployment.instanceId, senderProcessNonce: runtime.processNonce, accountRecordId: deployment.accountRecordId,
+            roomId: deployment.roomId, authContextRevision: 1 }), { flag: 'wx', mode: 0o600 });
+          deploymentFd = openSync(file, 'r');
+        }
         const child = spawn(binary, ['-test.run=^TestSessionFixtureServer$', '-test.timeout=30s'], {
           cwd: directory, env: { DSH_SESSION_FIXTURE: '1', DSH_QR_FIXTURE: qr, DSH_CHAT_COUNT_FILE: countPath,
-            DSH_DROP_SYNTHETIC_RESPONSE: '0', DSH_SENDER_NONCE: runtime.processNonce, TMPDIR: process.env.TMPDIR ?? directory },
-          stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+            DSH_DROP_SYNTHETIC_RESPONSE: '0', ...(privateDeployment ? {} : { DSH_SENDER_NONCE: runtime.processNonce }), TMPDIR: process.env.TMPDIR ?? directory },
+          stdio: privateDeployment ? ['pipe', 'pipe', 'pipe', 'ignore', deploymentFd!] : ['pipe', 'pipe', 'pipe'], shell: false });
+        if (deploymentFd !== undefined) closeSync(deploymentFd);
         const helper = new HelperProcess(child, 1, () => {}, 'session_http');
         await helper.initialize();
         expect(helper.identity.registrationPolicyDigest).toBe(registrationPolicyDigest());
         return helper;
-      } });
+      } } as ConstructorParameters<typeof FrozenSenderRuntime>[0]);
     let service: SenderService | null = null;
     try {
       expect((await runtime.beginAuthenticationMaintenance({ manifestPath: '/fixture', manifestSha256: 'a'.repeat(64),
@@ -187,12 +205,12 @@ describe('registration composition with Go test fixture', () => {
       await until(async () => (await runtime.sessionLoginStatus())?.state ?? null, (state) => state === 'confirmation_required');
       const waiting = await runtime.sessionLoginStatus();
       expect((await runtime.sessionConfirm(waiting!.bindingRef!)).ok).toBe(true);
-      service = new SenderService({ runtime, token: 'fixture-token', deployment: { schemaVersion: 2, transportKind: 'session_http',
+      service = new Service({ runtime, token: 'fixture-token', deployment: { schemaVersion: 2, transportKind: 'session_http',
         listenUrl: 'http://127.0.0.1:0', token: 'fixture-token', roomId: '12345', accountRecordId: 'fixture-account',
-        buildDigest: 'a'.repeat(64), instanceId: 'fixture-instance', dataDir: directory } });
+        buildDigest: deployment.buildDigest, instanceId: 'fixture-instance', dataDir: directory } });
       const origin = await service.start();
       const gateway = new SenderClient({ url: origin, token: 'fixture-token',
-        expected: { buildDigest: 'a'.repeat(64), instanceId: 'fixture-instance', transportKind: 'session_http' } });
+        expected: { buildDigest: deployment.buildDigest, instanceId: 'fixture-instance', transportKind: 'session_http' } });
       const journal = new FrozenPublicChatOperationJournal(directory);
       const controller = new PublicChatSendController({ deployment, gateway, journal, bounds: { dispatchIntervalMs: 0 },
         currentSenderState: () => runtime.state() });
@@ -209,7 +227,10 @@ describe('registration composition with Go test fixture', () => {
       expect((await controller.refreshQualification()).ok).toBe(true);
       // 反例（真实链路）：旧空参数授权在配置开启时仍保持普通语义——grant 无登记
       // 摘要，登记提交在该 grant 上被拒，不作为登记回复发送。
-      expect((await controller.authorize({})).ok).toBe(true);
+      const ordinaryAuthorization = privateDeployment
+        ? await controller.authorizeSingle(controller.singleTrialView().captureId!, true, {})
+        : await controller.authorize({});
+      expect(ordinaryAuthorization.ok).toBe(true);
       const ordinaryGrant = controller.currentFrozenGrant() as FrozenGrantSnapshot | null;
       expect(ordinaryGrant?.registrationPolicyDigest).toBeUndefined();
       expect(controller.submitRegistration({ event: { kind: 'chat', text: '怎么报名？' },
@@ -218,7 +239,10 @@ describe('registration composition with Go test fixture', () => {
       controller.revokeGrant('registration-settings-changed');
       await until(() => controller.hold ? null : 'ready', (state) => state === 'ready');
       expect((await controller.refreshQualification()).ok).toBe(true);
-      expect((await controller.authorize({ mode: 'registration', settingsRevision: 1 })).ok).toBe(true);
+      const registrationAuthorization = privateDeployment
+        ? await controller.authorizeSingle(controller.singleTrialView().captureId!, true, { mode: 'registration', settingsRevision: 1 })
+        : await controller.authorize({ mode: 'registration', settingsRevision: 1 });
+      expect(registrationAuthorization.ok).toBe(true);
       expect((controller.currentFrozenGrant() as FrozenGrantSnapshot | null)?.registrationPolicyDigest)
         .toBe(registrationPolicyDigest());
       coordinator = new RegistrationReplyCoordinator({ input, controller }, () => true);
@@ -235,9 +259,11 @@ describe('registration composition with Go test fixture', () => {
       expect(JSON.parse(readFileSync(countPath, 'utf8'))).toEqual({ chatCount: 1, valid: true });
       // 冷却内第二个问询：直接跳过，计数不变。
       const secondQuestion = { kind: 'chat', text: '我想登记，链接在哪？' };
-      expect(input.bindOriginal(secondQuestion, { rawId: 'raw-reg-2', rawType: 'WebcastChatMessage', roomId: '12345',
-        frameTimeUntrusted: 0, receivedAt: Date.now() })).toBe(true);
-      expect(coordinator.claimOriginal(secondQuestion)).toBe(true);
+      const secondBound = input.bindOriginal(secondQuestion, { rawId: 'raw-reg-2', rawType: 'WebcastChatMessage', roomId: '12345',
+        frameTimeUntrusted: 0, receivedAt: Date.now() });
+      // A dedicated single-use grant is exhausted after the first send.
+      expect(secondBound).toBe(!privateDeployment);
+      if (secondBound) expect(coordinator.claimOriginal(secondQuestion)).toBe(true);
       observer.rawMessage('socket', { method: 'WebcastChatMessage', msgId: 'raw-reg-2', payload: chatPayload(987654321n, Date.now(), '我想登记，链接在哪？') });
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(controller.registrationCooldownRemainingMs()).toBeGreaterThan(0);

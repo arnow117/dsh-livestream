@@ -7,7 +7,7 @@
 
 ## 渠道与分发
 
-- `alpha` 渠道以 **公开 GitHub Pre-release** 分发（本仓库，tag `alpha-20261129-r2`）：
+- `alpha` 渠道以 **公开 GitHub Pre-release** 分发（本仓库，tag `alpha-20261211-feat026`）：
   归档 + `SHA256SUMS` + `release.json` + 发布说明。任何人可下载，安装前提见
   [INSTALL.md](INSTALL.md)。
 - `stable` 渠道沿用同一份归档字节换渠道登记（见 [CHANNEL.md](CHANNEL.md)）。
@@ -43,7 +43,7 @@ tar 归档包含成员时间戳；esbuild 的 chunk 哈希名还混入构建输�
 
 ## 发布与审计边界
 
-**公开发布的内容**（tag `alpha-20261129-r2` 与对应 GitHub Pre-release）：
+**公开发布的内容**（tag `alpha-20261211-feat026` 与对应 GitHub Pre-release）：
 
 - 发布分支上的全部源码与文档：公开快照提交 + 发布编排。快照已剔除内部工作
   上下文（`.sdlc-v1/`、验证证据记录、机器人现场脚本）与仅限内部使用、不随插件再分发的角色包
@@ -69,7 +69,7 @@ CI（[release-alpha.yml](../../.github/workflows/release-alpha.yml)）只做只�
 
 ```sh
 node release/pipeline/run-release.mjs verify-source --repo <仓库> --commit <源码SHA> \
-  --ref refs/tags/alpha-20261129-r2
+  --ref refs/tags/alpha-20261211-feat026
 node release/pipeline/run-release.mjs ledger-check --repo <仓库>
 ```
 

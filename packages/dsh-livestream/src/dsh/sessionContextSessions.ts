@@ -20,7 +20,7 @@ import {
 } from './sessionContext';
 import { bindDirectory, verifyDirectory } from './sessionContextPaths';
 import { PRESET_ID, storeChannel } from './runtime';
-import type { StoreBinding } from './storeChannel';
+import { sameStoreBinding, type StoreBinding, type StoreSkill } from './storeChannel';
 
 export interface AdapterContext {
   get?(name: string): any;
@@ -102,13 +102,14 @@ export async function createManagedSession(ctx: AdapterContext, input: CreateSes
     bindings: { cwd: null, skills: [], roots: [] },
   } : null);
   if (!record) return { ok: false, status: 409, error: '没有已成功保存的会话设置；请先保存或使用原有创建方式' };
+  let capturedSkills: readonly StoreSkill[] | undefined;
   if (input.storeBinding) {
     // Until the bound-session tool and output consumption boundaries are
     // implemented, do not admit owner-configured local materials into it.
     if (record.config.enabled && (record.config.skillSources.some((entry) => entry.enabled) || record.config.readRoots.some((entry) => entry.enabled))) {
       return { ok: false, status: 409, error: '店铺会话尚不能使用本地 Skill 或资料根，请先清空启用项' };
     }
-    try { await storeChannel.skills(); } catch { return { ok: false, status: 503, error: '店铺岗位资料校验失败，无法创建会话' }; }
+    try { capturedSkills = await storeChannel.skills(input.storeBinding); } catch { return { ok: false, status: 503, error: '店铺岗位资料校验失败，无法创建会话' }; }
   }
   // 空 cwd 分支（沿用原 workspace）：创建前先按宿主 workspace 信息核对存在性，
   // 缺失时返回可修正错误，不依赖 native 内部报错（与 sessionController.create 同一 workspaceRegistry 判定）
@@ -128,7 +129,10 @@ export async function createManagedSession(ctx: AdapterContext, input: CreateSes
   const snapshot: SessionContextSnapshot = prepared.snapshot;
   const useWorkspace = !snapshot.effectiveCwd;
   if (input.storeBinding) {
-    snapshot.storeBinding = { ...input.storeBinding };
+    const { availableSkillBundle, ...binding } = input.storeBinding;
+    snapshot.storeBinding = binding;
+    snapshot.storeBundle = { identity: availableSkillBundle ?? { version: '1.0.0', manifestSha256: '024a07c87659d6c134290a44c29f379ed7e6361175bdcb58689e90216696f9a4' }, skills: [...capturedSkills!] };
+    if (!sameStoreBinding(binding, await storeChannel.binding())) return { ok: false, status: 409, error: '店铺绑定已变化，请重新开始' };
     if (useWorkspace) {
       const workspacePath = typeof input.workspaceId === 'string' ? ctx.get?.('workspaceRegistry')?.get?.(input.workspaceId)?.path : undefined;
       if (typeof workspacePath !== 'string') return { ok: false, status: 409, error: '无法核对默认工作区目录，已拒绝本次会话' };
@@ -189,6 +193,10 @@ export async function createManagedSession(ctx: AdapterContext, input: CreateSes
       discardActiveSession(sessionId);
       return { ok: false, status: 409, error: '工作目录在创建过程中失效，已拒绝本次会话' };
     }
+  }
+  if (input.storeBinding && !sameStoreBinding(input.storeBinding, await storeChannel.binding())) {
+    discardActiveSession(sessionId);
+    return { ok: false, status: 409, error: '店铺绑定已变化，请重新开始' };
   }
   registerActiveSession(snapshot, composition);
   registerObservationSession(sessionId);

@@ -26,6 +26,8 @@ node <解包目录>/install.mjs --harness-root <Harness 工作区根> --profile 
 readlink <Harness根>/workbench/current      # 回退后应指向 previous 的 versions/<id>
 shasum -a 256 <Harness根>/workbench/versions/<previous id>/.contents-manifest.json
 # 应等于该版本的安装身份（版本身份未变）
+readlink <Harness根>/.dsh/profiles/<profile>/node_modules/dsh-livestream
+# 应指向 workbench/current/plugin（恢复后的相对路径为 ../../../../workbench/current/plugin）
 ```
 
 ## 失败回归口径

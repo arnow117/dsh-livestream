@@ -25,16 +25,19 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+import { assertPrivatePluginRoot, assertPublicPluginRoot } from './registration-variant.mjs';
+
 const run = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 function parseArgs(argv) {
-  const args = { root: '', assets: '', output: '' };
+  const args = { root: '', assets: '', output: '', privateTrial: false };
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
-    if (key === '--root') args.root = argv[++index] ?? '';
+    if (key === '--private-trial' && !args.privateTrial) args.privateTrial = true;
+    else if (key === '--root') args.root = argv[++index] ?? '';
     else if (key === '--assets') args.assets = argv[++index] ?? '';
     else if (key === '--output') args.output = argv[++index] ?? '';
     else throw new Error(`未知参数：${key}`);
@@ -42,7 +45,7 @@ function parseArgs(argv) {
   if (!args.root || !args.assets || !args.output || !args.output.endsWith('.tar.gz')) {
     throw new Error('用法：package.mjs --root <插件目录> --assets <固定资产根> --output <candidate.tar.gz>');
   }
-  return { root: resolve(args.root), assets: resolve(args.assets), output: resolve(args.output) };
+  return { root: resolve(args.root), assets: resolve(args.assets), output: resolve(args.output), privateTrial: args.privateTrial };
 }
 
 /** node_modules/.bin 里是命令行软链，运行时不依赖它们，不进安装件。 */
@@ -122,6 +125,8 @@ async function exists(path) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.privateTrial) await assertPrivatePluginRoot(args.root);
+  else await assertPublicPluginRoot(args.root);
   const manifest = JSON.parse(await readFile(join(here, 'assets.json'), 'utf8'));
 
   const pluginManifest = JSON.parse(await readFile(join(args.root, 'package.json'), 'utf8'));
@@ -191,7 +196,10 @@ async function main() {
     try {
       // macOS bsdtar otherwise adds AppleDouble metadata members, which are not
       // listed by its default -t output and are absent from the file manifest.
-      await run('tar', ['-czf', archiveTemporary, '-C', staging, '.'], {
+      const metadataFlags = process.platform === 'darwin'
+        ? ['--no-xattrs', '--no-acls', '--no-fflags', '--uid', '0', '--gid', '0', '--uname', 'root', '--gname', 'wheel']
+        : ['--no-xattrs', '--no-acls', '--owner=0', '--group=0', '--numeric-owner'];
+      await run('tar', [...metadataFlags, '-czf', archiveTemporary, '-C', staging, '.'], {
         env: { ...process.env, COPYFILE_DISABLE: '1' },
       });
 

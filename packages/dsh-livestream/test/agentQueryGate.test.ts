@@ -59,6 +59,12 @@ describe('agent query tool entry feedback and clarify continuation', () => {
       if (url.hostname === 'nominatim.openstreetmap.org') {
         const q = url.searchParams.get('q') ?? '';
         geocoderQueries.push(q);
+        if (q === '北京市') return Response.json([{
+          name: '北京市', category: 'boundary', type: 'administrative',
+          address: { state: '北京市', city: '北京市', country_code: 'cn' },
+          lat: '39.9', lon: '116.4', boundingbox: ['39', '41', '116', '117'],
+          geojson: { type: 'Polygon', coordinates: [[[116, 39], [117, 39], [117, 41], [116, 41], [116, 39]]] },
+        }]);
         if (q === '北京市朝阳区') return Response.json(changchunOnly);
         if (q === '新华区') return Response.json(xinhuaRows);
         if (q.includes('朝阳')) {
@@ -72,7 +78,9 @@ describe('agent query tool entry feedback and clarify continuation', () => {
         const bbox = (url.searchParams.get('bbox') ?? '').split(',').map(Number);
         const chaoyang = bbox[2] > 42 || bbox[0] > 40;
         const xinhua = bbox[1] > 113 && bbox[1] < 116;
-        const station = chaoyang ? { icaoId: 'ZYCY', name: 'Chaoyang', lat: 41.5, lon: 120.5, temp: 4 }
+        const beijing = bbox[1] >= 116 && bbox[1] < 117 && bbox[0] < 40;
+        const station = beijing ? { icaoId: 'ZBAA', name: 'Beijing fixture', lat: 39.9, lon: 116.4, temp: 5 }
+          : chaoyang ? { icaoId: 'ZYCY', name: 'Chaoyang', lat: 41.5, lon: 120.5, temp: 4 }
           : xinhua ? { icaoId: 'ZBSJ', name: 'Shijiazhuang', lat: 38.05, lon: 114.48, temp: 6 }
           : { icaoId: 'ZBTS', name: 'Fixture', lat: 40.6, lon: 110.0, temp: 9 };
         return Response.json([{ ...station, obsTime: Math.floor(Date.now() / 1000) - 60 }]);
@@ -172,6 +180,21 @@ describe('agent query tool entry feedback and clarify continuation', () => {
     const accepted = JSON.parse((String(await weather.execute({ location: '内蒙古包头市' }, { agent, signal: third.signal })).split('\n').slice(1).join('\n')));
     expect(accepted.status).toBe('evidence');
     expect(accepted.evidenceText).toContain('9℃');
+  });
+
+  it('runs the normal Beijing today question through the weather source', async () => {
+    const { queryTurns } = await import('../src/dsh/queryTurns');
+    const agent = { session: { id: 'live' } };
+    const signal = new AbortController().signal;
+    queryTurns.remember('beijing-today', [{ participant: 'a', text: '北京今天的天气怎么样？' }]);
+    queryTurns.begin(agent, 10, 'live', runtime.show.stage.outputEpoch!, signal, [{ id: 'beijing-today' }]);
+    const before = avwx_calls;
+    const result = JSON.parse(String(await tools.get('weather_lookup').execute({ location: '北京' }, { agent, signal })).split('\n').slice(1).join('\n'));
+    expect(geocoderQueries.at(-1)).toBe('北京市');
+    expect(avwx_calls).toBe(before + 1);
+    expect(result.status).toBe('evidence');
+    expect(result.evidenceText).toContain('5℃');
+    expect(result.sources.some((source: { name: string }) => source.name.includes('NOAA'))).toBe(true);
   });
 
 });

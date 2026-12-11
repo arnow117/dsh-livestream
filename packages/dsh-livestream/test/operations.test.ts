@@ -100,8 +100,9 @@ it('restores the on-air Bilibili script before using the saved changes in a new 
   let current: Awaited<ReturnType<typeof attach>> | undefined;
   try {
     current = await attach(false);
-    expect((await current.call('operations', { domain: 'script', expectedRevision: 0, text: '本场话术', opening: '本场开场' })).status).toBe(200);
+    expect((await current.call('operations', { domain: 'script', expectedRevision: 0, text: '本场话术', opening: '本场开场', persona: '本场人设' })).status).toBe(200);
     expect((await current.call('onair', { sessionId: 'original-show' })).status).toBe(200);
+    expect(current.runtime.frozenPersonas.read('original-show')).toBe('本场人设');
     expect((await current.call('operations', { domain: 'script', expectedRevision: 1, text: '下一场话术', opening: '下一场开场', persona: '下一场人设' })).status).toBe(200);
     current.dispose();
 
@@ -109,7 +110,7 @@ it('restores the on-air Bilibili script before using the saved changes in a new 
     await vi.waitFor(() => expect(current!.runtime.show.currentSession).toBe('original-show'));
     expect(current.resolveAgent).toHaveBeenCalledWith('original-show');
     const restored = await (await current.call('operations')).json();
-    expect(restored.active).toEqual({ sessionId: 'original-show', script: { revision: 1, text: '本场话术', opening: '本场开场' }, productId: null });
+    expect(restored.active).toEqual({ sessionId: 'original-show', script: { revision: 1, text: '本场话术', opening: '本场开场', persona: '本场人设' }, productId: null });
     expect(restored.operations.script).toEqual({ revision: 2, text: '下一场话术', opening: '下一场开场', persona: '下一场人设' });
     expect(statSync(join(data, 'live.json')).mode & 0o777).toBe(0o600);
 
@@ -118,6 +119,8 @@ it('restores the on-air Bilibili script before using the saved changes in a new 
     expect((await current.call('onair', { sessionId: 'next-show' })).status).toBe(200);
     const next = await (await current.call('operations')).json();
     expect(next.active?.script).toEqual({ revision: 2, text: '下一场话术', opening: '下一场开场', persona: '下一场人设' });
+    expect(current.runtime.frozenPersonas.read('original-show')).toBe('本场人设');
+    expect(current.runtime.frozenPersonas.read('next-show')).toBe('下一场人设');
     expect(network).not.toHaveBeenCalled();
   } finally {
     current?.dispose();
@@ -163,4 +166,63 @@ it('keeps the saved persona on omitted saves, clears back to the default with an
   expect(parseOperationsSave({ domain: 'script', expectedRevision: 4, text: 'x', persona: 'a', opening: 'b' })).not.toBeNull();
   expect(parseOperationsSave({ domain: 'script', expectedRevision: 4, text: 'x', persona: 'a', extra: 1 })).toBeNull();
   expect(parseOperationsSave({ domain: 'script', expectedRevision: 4, text: 'x', persona: '好\uDC00' })).toBeNull();
+});
+
+it('does not consume a legacy Douyin snapshot when Bilibili is selected after restart', async () => {
+  const { dir } = store();
+  const data = join(dir, 'dsh-livestream');
+  mkdirSync(data);
+  writeFileSync(join(data, 'settings.json'), JSON.stringify({ livePlatform: 'bilibili', stagePort: 0, stageToken: 'fixture' }));
+  const snapshot = { sessionId: 'old-douyin', platform: 'douyin', roomId: null, streamId: null, logFile: '', at: Date.now(), startedAt: Date.now() - 100, broadcasting: false };
+  const file = join(data, 'live.json');
+  writeFileSync(file, JSON.stringify(snapshot), { mode: 0o600 });
+  vi.stubEnv('DSH_HOME', dir);
+  vi.stubEnv('DSH_LIVESTREAM_LOCAL_REHEARSAL', undefined);
+  vi.resetModules();
+  const runtime = await import('../src/dsh/runtime');
+  const host = await import('../src/dsh/index');
+  let cancel = () => {};
+  const resolveAgent = vi.fn();
+  try {
+    host.apply({
+      effect(effect: () => unknown, label?: string) { if (label === 'dsh-livestream resume') cancel = effect() as () => void; },
+      provide() {},
+      get: () => ({ agents: { resolveAgent } }),
+      connection: { fetch: { register: () => () => {} } },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(snapshot);
+    expect(runtime.show.isOnAir).toBe(false);
+    expect(resolveAgent).not.toHaveBeenCalled();
+  } finally {
+    cancel();
+    runtime.show.dispose();
+    vi.unstubAllEnvs();
+  }
+});
+
+it('archives the old snapshot at host apply before registering any effect, and fails closed on conflicts', async () => {
+  const { dir } = store();
+  const data = join(dir, 'dsh-livestream');
+  mkdirSync(data);
+  const source = join(data, 'live.json');
+  const snapshot = { platform: 'douyin', sessionId: 'old-apply', startedAt: 10, at: 20 };
+  writeFileSync(source, JSON.stringify(snapshot), { mode: 0o600 });
+  vi.stubEnv('DSH_HOME', dir);
+  try {
+    vi.resetModules();
+    const runtime = await import('../src/dsh/runtime');
+    const host = await import('../src/dsh/index');
+    let effects = 0;
+    const ctx = { effect() { effects++; }, provide() {}, connection: { fetch: { register() { return () => {}; } } } };
+    host.apply(ctx as never);
+    expect(effects).toBeGreaterThan(0);
+    expect(runtime.legacyPersonaEvidence.read('old-apply')).toEqual(snapshot);
+    writeFileSync(source, JSON.stringify({ ...snapshot, at: 21 }));
+    effects = 0;
+    expect(() => host.apply(ctx as never)).toThrow(/冲突/);
+    expect(effects).toBe(0);
+    expect(JSON.parse(readFileSync(source, 'utf8')).at).toBe(21);
+    runtime.show.dispose();
+  } finally { vi.unstubAllEnvs(); }
 });

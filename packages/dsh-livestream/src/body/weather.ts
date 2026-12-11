@@ -1,7 +1,22 @@
 import { isIP } from 'node:net';
 import booleanPointInPolygon from '@turf/boolean-point-in-polygon';
 import { WeatherCache, type WeatherCacheEntry, type WeatherCacheKind } from './weatherCache';
-import type { QueryRequest, QueryResult, QuerySource } from '../shared/readOnlyQuery';
+import type { QueryRequest, QueryResult, QuerySource, WeatherQueryContext } from '../shared/readOnlyQuery';
+import {
+  ISO_PROVINCE_NAMES,
+  PROVINCE_CODE_SHAPE,
+  REGION_ALIASES,
+  adminLevelOf,
+  normalizedProvinceName,
+  provinceOfAdminName,
+} from './adminDivisions';
+
+/** 行上省级 state 锚的归一：能映射到已知省级行政区（含自治区简称）时返回全称，未知名返回 null（不可核对）。 */
+function knownStateProvince(state: unknown): string | null {
+  if (typeof state !== 'string' || !state) return null;
+  const normalized = normalizedProvinceName(state);
+  return normalized !== null && provinceOfAdminName(normalized) === normalized ? normalized : null;
+}
 
 const GEO_DEFAULT = 'https://nominatim.openstreetmap.org/search';
 const AWC = 'https://aviationweather.gov/api/data/metar';
@@ -22,16 +37,90 @@ interface WeatherOptions {
 }
 
 /** 五个省级自治区的全称与通用简称；匹配时仍以地理编码数据自身的 state 字段为准。 */
-const AUTONOMOUS_REGIONS: ReadonlyArray<readonly [string, string]> = [
-  ['内蒙古自治区', '内蒙古'],
-  ['广西壮族自治区', '广西'],
-  ['西藏自治区', '西藏'],
-  ['宁夏回族自治区', '宁夏'],
-  ['新疆维吾尔自治区', '新疆'],
-];
+const AUTONOMOUS_REGIONS = REGION_ALIASES;
 const HAN_ONLY = /^[\u4e00-\u9fff]+$/;
 /** 结尾的一个层级字（含多字后缀）；「州」也是常见城市名用字（杭州、苏州），只在结尾作为层级字。 */
 const LEAF_SUFFIX = /(?:自治县|自治旗|自治州|[市县区盟旗州])$/;
+
+/** 行自身归属锚互相矛盾（代码对代码、代码对 state/city）的裁决值：与「未知」「明确异地」三者保持区分。 */
+const CODE_CONFLICT = Symbol('municipality-code-conflict');
+
+/**
+ * 行上可信且无冲突的省级行政代码锚（2026-12-03 生产实测：北京市朝阳区行缺 state、city 为本名，
+ * ISO3166-2-lvl4=CN-BJ 是该行唯一的省级归属锚；长春市朝阳区行带 state=吉林省 + CN-JL）。
+ * - 恰有一个已映射省级代码、且不与行上其余省级形状代码或已有 state/省级名字面 city 锚矛盾
+ *   → 返回该省级行政区名（直辖市或省/自治区，第三轮复审 3b：代码表扩展到全部省级）；
+ * - 行自身锚互相矛盾（多个互斥省级代码、并存未映射的省级形状代码、代码与 state 不一致、
+ *   代码与省级名字面 city 锚不一致——如 city=北京市 + CN-JL，或 state=北京市 + city=长春市
+ *   的跨省自相矛盾行，第四轮复审 r4-geocoder 反例）→ 返回 CODE_CONFLICT：
+ *   该行数据不可信，任何分支不得采信；
+ * - 没有省级代码或代码不可解析 → 返回 null：维持既有锚核对，不据此放宽。
+ * city 与行本名相同的自指锚不参与矛盾判定（生产实测直辖市/区县行的 city 常为本名）；
+ * city 为代码省级的下级归属（provinceOfAdminName(city) === 代码省级，如长春市 + CN-JL）
+ * 不是矛盾（复审 3b 裁决的边界）；state 按自治区全称/简称归一后比对（内蒙古 ↔ 内蒙古自治区）。
+ */
+function municipalityCodeAnchor(row: any): string | null | typeof CODE_CONFLICT {
+  const address = row?.address;
+  if (!address || typeof address !== 'object') return null;
+  const values = new Set<string>();
+  for (const [key, value] of Object.entries(address)) {
+    if (!/^ISO3166-2/i.test(key) || typeof value !== 'string') continue;
+    values.add(value.trim().toUpperCase());
+  }
+  const mappedNames = new Set<string>();
+  for (const value of values) {
+    const name = ISO_PROVINCE_NAMES[value];
+    if (name) mappedNames.add(name);
+  }
+  if (mappedNames.size > 1) return CODE_CONFLICT;
+  if (mappedNames.size === 1) {
+    const [name] = [...mappedNames];
+    const [code] = [...values].filter((value) => ISO_PROVINCE_NAMES[value] === name);
+    for (const value of values) {
+      // 并存另一个省级行政区划代码（如 CN-JL 与 CN-BJ 同行，或未映射的省级形状代码）→ 行自身矛盾，不取其一采信
+      if (value !== code && PROVINCE_CODE_SHAPE.test(value)) return CODE_CONFLICT;
+    }
+    // 行本名自身是已知行政区（如行名「长春市」属吉林省）而可信代码指向另一省级（CN-BJ）：
+    // 自指 city 豁免不掩盖行名归属与代码锚的矛盾（第五轮复审 r5 反例）→ 行不可信
+    const nameProvince = provinceOfAdminName(row?.name);
+    if (nameProvince !== null && nameProvince !== name) return CODE_CONFLICT;
+    const state: unknown = address.state;
+    const city: unknown = address.city;
+    const stateProvince = knownStateProvince(state);
+    if (stateProvince !== null && stateProvince !== name) return CODE_CONFLICT;
+    if (typeof city === 'string' && city !== '' && city !== name && city !== row.name) {
+      // 已知行政区 city 锚必须归属代码省级：跨省（city=长春市 + CN-BJ、city=北京市 + CN-JL）
+      // 是行自身矛盾；未知层级名的 city 维持既有核对不据此放宽
+      const cityProvince = provinceOfAdminName(city);
+      if (cityProvince !== null && cityProvince !== name) return CODE_CONFLICT;
+      const cityLevel = adminLevelOf(city);
+      if (cityLevel !== null && cityLevel !== 'prefecture') return CODE_CONFLICT;
+    }
+    return name;
+  }
+  return null;
+}
+
+/**
+ * 行自身 state/city 归属锚的跨省矛盾（无代码行同样适用，第四轮复审 r4-geocoder
+ * conflicting-prefecture-no-code 反例）：state 与 city 都能映射到已知省级行政区且互不一致
+ * （state=北京市 + city=长春市）→ 该行数据不可信。city 为行本名的自指锚不参与判定；
+ * 单侧未知（无法映射省级）不是矛盾，交由逐级核对按「未知」处理。
+ */
+function rowSelfContradiction(row: any): boolean {
+  const address = row?.address;
+  if (!address || typeof address !== 'object') return false;
+  const state = address.state;
+  const city = address.city;
+  const stateProvince = knownStateProvince(state);
+  // 行本名是已知行政区（行名「长春市」属吉林省）而 state 锚指向另一省级（state=北京市）：
+  // 行名自身归属与 state 矛盾（第五轮复审 r5 反例），无论 city 形状与有无代码都不可信
+  const nameProvince = provinceOfAdminName(row?.name);
+  if (nameProvince !== null && stateProvince !== null && nameProvince !== stateProvince) return true;
+  if (typeof city !== 'string' || !city || city === row?.name) return false;
+  const cityProvince = provinceOfAdminName(city);
+  return stateProvince !== null && cityProvince !== null && stateProvince !== cityProvince;
+}
 
 export interface ParsedWeatherLocation {
   kind: 'municipality' | 'province' | 'region' | 'bare';
@@ -112,8 +201,8 @@ function locationNameCandidates(parsed: ParsedWeatherLocation): string[] {
   return [...parsed.names];
 }
 
-function municipalityAnchor(row: any, city: string): boolean {
-  return [row.address?.city, row.address?.state].includes(city);
+function municipalityAnchor(row: any, city: string, codeAnchor?: string | null): boolean {
+  return [row.address?.city, row.address?.state].includes(city) || codeAnchor === city;
 }
 
 /**
@@ -132,45 +221,87 @@ function rowMatchesParent(row: any, parents: string[]): boolean {
 }
 
 /**
- * 同一次逐级判定区分三种结果：matched（全部限定一致）、excluded（任一限定明确不符）、
- * unanchored（缺归属锚、无法核对）。候选裁决由调用方汇总：matched 唯一且无 unanchored 才采信。
+ * 同一次逐级判定区分四种结果：matched（全部限定一致）、excluded（任一限定明确不符）、
+ * unanchored（缺归属锚、无法核对）、conflicted（行自身归属锚互相矛盾，整行不可信）。
+ * 候选裁决由调用方汇总：matched 唯一且无 unanchored/conflicted 才采信。
  */
-function classifyRow(row: any, parsed: ParsedWeatherLocation, parents?: string[]): 'matched' | 'excluded' | 'unanchored' {
+function classifyRow(row: any, parsed: ParsedWeatherLocation, parents?: string[]): 'matched' | 'excluded' | 'unanchored' | 'conflicted' {
   if (!row || row.category !== 'boundary' || row.type !== 'administrative' || row.address?.country_code !== 'cn') return 'excluded';
   if (!locationNameCandidates(parsed).includes(row.name)) return 'excluded';
+  const code = municipalityCodeAnchor(row);
+  if (code === CODE_CONFLICT || rowSelfContradiction(row)) return 'conflicted';
+  const codeAnchor = code;
   const state: unknown = row.address?.state;
   const hasState = typeof state === 'string' && !!state;
+  // 行上 state 锚的省级归一：能映射到已知省级（含自治区简称）才是「明确锚」；
+  // 未知名（第四轮复审 r4-geocoder unknown-state 反例）不可核对，只能当「未知」，
+  // 不得在任何方向当作明确矛盾排除（同名正确行旁的未知行须澄清而非采信唯一）。
+  const stateProvince = hasState ? knownStateProvince(state) : null;
+  // city 与行本名相同的自指锚不携带独立归属信息（生产实测直辖市/区县行 city 常为本名）：
+  // 它既不能证明限定一致，也不能据此判矛盾（2026-12-03 探针：同名 city=本名 行是「未知」不是「异地」）
+  const city: unknown = row.address?.city;
+  const hasCityAnchor = typeof city === 'string' && !!city && city !== row.name;
   const municipality = parsed.kind === 'municipality';
   if (parents?.length) {
-    // 同一次逐级核对区分三种结果：
-    // matched = 全部限定被行上已有锚核对通过（限定是省则核对 state、限定是市则核对 city）
-    // excluded = 行上已有锚与限定明确矛盾（限定是省但行的 state 是另一个省级单位、限定是市但行的 city 是另一个市级单位）
-    // unanchored = 行缺少限定所需的锚（缺 state 或缺 city），可能同省异市，须澄清
-    let allVerified = true;
+    // 同一次逐级核对区分三种结果（第三轮复审裁决：按限定层级区分「明确矛盾」与「无法核对」，
+    // 不再「有锚不匹配即矛盾」地以省锚排除市级限定）：
+    // matched = 全部限定被行上已有锚核对通过（省限定核对 state/代码、市限定核对 city、
+    //           直辖市限定可由行上可信且无冲突的 ISO3166-2 代码核对）
+    // excluded = 有与本限定同层级（或省级代码）明确不符的锚（限定是省但 state 是另一省级单位、
+    //            限定是市但 city 是另一已知市、可信省级代码容纳不了该限定）
+    // unanchored = 该限定缺本级锚、且上级锚可能容纳它（如 state=吉林省 缺 city 对「长春市」）
+    //              →「未知」，须澄清，不据省锚排除
     let anyContradicted = false;
     let anyUnverifiable = false;
     for (const parent of parents) {
-      const stateMatch = row.address?.state === parent;
-      const cityMatch = row.address?.city === parent;
-      if (stateMatch || cityMatch) continue;
-      // 该限定未被行上任何已有锚直接核对
-      if (row.address?.state !== undefined || row.address?.city !== undefined) {
-        // 行上有至少一个归属锚但不匹配该限定 → 明确矛盾
-        anyContradicted = true;
+      if (qualifierMatchesRow(row, parent) || codeAnchor === parent) continue;
+      const level = adminLevelOf(parent);
+      const parentProvince = provinceOfAdminName(parent);
+      if (level === 'prefecture') {
+        // 地级限定：行上市级已知名（另一地级/省级名）明确不符 → 矛盾；否则看上级锚：
+        // state/代码与限定所属省不符 → 矛盾；所属省一致或缺上级锚 → 无法核对（未知）
+        const cityLevel = hasCityAnchor ? adminLevelOf(city) : null;
+        if (cityLevel !== null && city !== parent) anyContradicted = true;
+        else if (parentProvince !== null && ((stateProvince !== null && stateProvince !== parentProvince)
+          || (codeAnchor !== null && codeAnchor !== parentProvince))) anyContradicted = true;
+        else anyUnverifiable = true;
+      } else if (level === 'municipality') {
+        // 直辖市限定：state/代码是同级省级锚、city 锚是已知行政区名，明确不符即矛盾
+        if ((stateProvince !== null && stateProvince !== parent) || (codeAnchor !== null && codeAnchor !== parent)
+          || (hasCityAnchor && city !== parent && adminLevelOf(city) !== null)) anyContradicted = true;
+        else anyUnverifiable = true;
+      } else if (level === 'province') {
+        // 省/自治区限定：state 与代码都是同级锚，明确不符即矛盾；已知行政区 city 锚
+        // 归属另一省也矛盾（如 city=长春市 行对「湖北省」限定）；其余无法核对
+        if ((stateProvince !== null && stateProvince !== parent) || (codeAnchor !== null && codeAnchor !== parent)
+          || (hasCityAnchor && city !== parent && provinceOfAdminName(city) !== null && provinceOfAdminName(city) !== parent)) anyContradicted = true;
+        else anyUnverifiable = true;
       } else {
-        anyUnverifiable = true;
+        // 未知层级限定（正常解析不会产生）：无法区分容纳与矛盾，保守按矛盾处理（fail-closed）
+        anyContradicted = true;
       }
     }
     if (anyContradicted) return 'excluded';
     if (anyUnverifiable) return 'unanchored';
-    // 反向核对：行上已有 state 须与某限定一致（省名/市名），否则确定异地
-    if (hasState && !parents.includes(state as string)) return 'excluded';
+    // 反向核对：行上已有省级锚（state/可信代码）须与某限定一致，或已知容纳全部限定
+    // （复审 3：只问「长春市朝阳区」时 state=吉林省/CN-JL 容纳长春市 → 一致，不排除；
+    //   第四轮复审：限定栈是自治区简称「内蒙古」时按别名归一比对，不得当明确矛盾排除）
+    const containsAllParents = (provinceName: string) => parents.every((parent) => {
+      if (parent === provinceName) return true;
+      const parentProvince = provinceOfAdminName(parent);
+      return parentProvince !== null && parentProvince === provinceName;
+    });
+    if (stateProvince !== null && !parents.includes(state as string) && !containsAllParents(stateProvince)) return 'excluded';
+    if (codeAnchor && !parents.includes(codeAnchor) && !containsAllParents(codeAnchor)) return 'excluded';
     return 'matched';
   }
   switch (parsed.kind) {
     case 'municipality':
-      if (!parsed.leaf) return municipalityAnchor(row, parsed.names[0]) && row.name === parsed.names[0] ? 'matched' : 'unanchored';
-      return municipalityAnchor(row, parsed.names[0]) ? 'matched' : 'unanchored';
+      // 可信代码指向别的直辖市：行自身锚一致、只是明确属于另一直辖市 →「明确异地」排除
+      // （复审 3c：不再按行内矛盾拖入澄清；行自身矛盾由 municipalityCodeAnchor 的 CODE_CONFLICT 承担）
+      if (codeAnchor && codeAnchor !== parsed.names[0]) return 'excluded';
+      if (!parsed.leaf) return municipalityAnchor(row, parsed.names[0], codeAnchor) && row.name === parsed.names[0] ? 'matched' : 'unanchored';
+      return municipalityAnchor(row, parsed.names[0], codeAnchor) ? 'matched' : 'unanchored';
     case 'province':
       if (!parsed.leaf) return state === parsed.names[0] && row.name === parsed.names[0] ? 'matched' : 'excluded';
       return state === parsed.names[0] ? 'matched' : 'excluded';
@@ -188,11 +319,6 @@ function matchesLocation(row: any, parsed: ParsedWeatherLocation, parents?: stri
 /** 区/旗这类重名率高的叶名单独出现时，必须有原文上级行政区限定才能查证。 */
 function needsParentQualifier(parsed: ParsedWeatherLocation): boolean {
   return parsed.kind === 'bare' && !!parsed.leaf && /(?:自治区|旗|区)$/.test(parsed.leaf);
-}
-
-/** 同名候选行：是否计入未消解歧义由 classifyRow 的三态裁决（matched/excluded/unanchored）决定。 */
-function sameNameCandidate(row: any, parsed: ParsedWeatherLocation): boolean {
-  return classifyRow(row, parsed) !== 'matched';
 }
 
 function geoArea(row: any): Area | null {
@@ -244,13 +370,22 @@ export function createWeatherSource(options: WeatherOptions) {
   const diagnose = (code: string) => { try { options.onDiagnostic?.(code); } catch { /* diagnostic must not affect queries */ } };
   let requests = 0;
 
-  async function get(url: string, kind: WeatherCacheKind, signal: AbortSignal, lifetime: number | ((data: unknown) => number)): Promise<WeatherCacheEntry> {
+  async function get(url: string, kind: WeatherCacheKind, signal: AbortSignal, lifetime: number | ((data: unknown) => number), context?: WeatherQueryContext): Promise<WeatherCacheEntry> {
     const existing = await cache.get(kind, url, signal);
     if (existing && existing.validUntil > now()) return existing;
     await cache.ensureCapacity(kind, url, signal);
     if (kind === 'geo') await cache.waitForGeo(signal);
     signal.throwIfAborted();
     if (++requests > 3) throw new Error('request_limit');
+    // 外发前的授权接缝（第四轮复审 r4-two-requests 反例）：每个独立外发（地理编码/观测/预报）
+    // 在实际 fetch 前复核当轮授权；该复核解析之后到 fetchImpl 调用之间没有任何其他 await，
+    // 命中缓存的外发不发生、也不复核。授权方声明的保证边界见 executeQuery 的 verifyAuthorized。
+    if (context?.authorizeRequest) {
+      if (!(await context.authorizeRequest(kind, signal))) throw new Error('request_unauthorized');
+    }
+    // 授权接缝返回后、fetchImpl 前的信号复查（第五轮复审 P2-3）：授权等待期间的截止/取消
+    // 到达时不以 aborted signal 调用 fetchImpl——未外发的请求就此收尾，并发槽随查询结束释放。
+    signal.throwIfAborted();
     const headers: Record<string, string> = { 'User-Agent': USER_AGENT, Accept: 'application/json' };
     if (kind === 'forecast' && existing?.lastModified) headers['If-Modified-Since'] = existing.lastModified;
     const response = await fetchImpl(url, { method: 'GET', headers, redirect: 'error', signal });
@@ -314,7 +449,7 @@ export function createWeatherSource(options: WeatherOptions) {
     }
   }
 
-  async function query(request: WeatherRequest, signal: AbortSignal): Promise<QueryResult> {
+  async function query(request: WeatherRequest, signal: AbortSignal, context?: WeatherQueryContext): Promise<QueryResult> {
     requests = 0;
     try {
       const parsed = parseWeatherLocation(request.location);
@@ -330,8 +465,10 @@ export function createWeatherSource(options: WeatherOptions) {
       const resolveRows = (data: any[]): { matches: any[]; unresolved: any[] } => {
         const classes = data.map((row) => ({ row, verdict: classifyRow(row, parsed, request.parent?.length ? request.parent : undefined) }));
         const matches = classes.filter(({ verdict }) => verdict === 'matched').map(({ row }) => row);
-        // 同名但「缺锚未知」的行（含带限定栈时无法核对归属的行）保留为未消解歧义
-        const unresolved = classes.filter(({ verdict, row }) => verdict === 'unanchored' && sameNameCandidate(row, parsed)).map(({ row }) => row);
+        // 同名但「核对不了限定（未知）」或「归属锚自相矛盾（冲突）」的行一律保留为未消解歧义
+        // （复审 3a：带限定栈时无法核对归属的行不因省锚「看起来排除」而放行——未知行须澄清；
+        // 冲突行（数据不可信）既不采信也不当作明确异地放行——只有锚完整指向异地的行才可排除）
+        const unresolved = classes.filter(({ verdict }) => verdict === 'unanchored' || verdict === 'conflicted').map(({ row }) => row);
         return { matches, unresolved };
       };
       const geoEntry = await get(geoUrl.href, 'geo', signal, (data) => {
@@ -339,7 +476,7 @@ export function createWeatherSource(options: WeatherOptions) {
         const { matches, unresolved } = resolveRows(data);
         if (matches.length !== 1 || unresolved.length > 0) return HOUR;
         return geoArea(matches[0]) ? 30 * DAY : -1;
-      });
+      }, context);
       if (!Array.isArray(geoEntry.data) || geoEntry.data.length > 3) throw new Error('geo_invalid');
       const { matches, unresolved } = resolveRows(geoEntry.data);
       if (matches.length !== 1 || unresolved.length > 0) {
@@ -359,7 +496,7 @@ export function createWeatherSource(options: WeatherOptions) {
         url.searchParams.set('bbox', [outward(south, true), outward(west, true), outward(north, false), outward(east, false)].join(','));
         url.searchParams.set('format', 'json');
         url.searchParams.set('hours', '2');
-        const current = await get(url.href, 'current', signal, 5 * 60_000);
+        const current = await get(url.href, 'current', signal, 5 * 60_000, context);
         if (!Array.isArray(current.data) || current.data.length >= 400) return limited('观测数据为空或不完整。');
         const rows = current.data.filter((row: any) => row && typeof row.icaoId === 'string' && /^[A-Z0-9]{4}$/.test(row.icaoId)
           && typeof row.name === 'string' && row.name.length > 0 && row.name.length <= 200
@@ -379,6 +516,7 @@ export function createWeatherSource(options: WeatherOptions) {
         const observed = new Date(selected.obsTime * 1000).toISOString();
         return {
           kind: 'weather', status: 'evidence',
+          weatherTemperatures: { kind: 'observed', at: observed, celsius: selected.temp },
           evidenceText: `区域内 ${selected.name}（${selected.icaoId}，${selected.lat}, ${selected.lon}）附近在 ${observed} 的观测气温 ${selected.temp}℃。仅代表该站附近，不代表全市或全区平均。`,
           sources: [source('NOAA Aviation Weather Center', url.href, current.retrievedAt, { kind: 'observed', value: observed, verbatim: observed }), osm, copyright],
           limitation: '观测仅代表所标注的站点和时间。',
@@ -390,7 +528,7 @@ export function createWeatherSource(options: WeatherOptions) {
       const url = new URL(MET);
       url.searchParams.set('lat', lat.toFixed(4));
       url.searchParams.set('lon', lon.toFixed(4));
-      const forecast = await get(url.href, 'forecast', signal, 3 * HOUR);
+      const forecast = await get(url.href, 'forecast', signal, 3 * HOUR, context);
       const properties = (forecast.data as any)?.properties;
       if (!validTime(properties?.meta?.updated_at) || properties?.meta?.units?.air_temperature !== 'celsius'
         || !Array.isArray(properties.timeseries) || properties.timeseries.length > 1000) return limited('预报来源缺少可确认的时间或单位。');
@@ -404,6 +542,7 @@ export function createWeatherSource(options: WeatherOptions) {
       const text = displayed.map((point: any) => `${new Date(point.time).toISOString()}：${point.data.instant.details.air_temperature}℃`).join('；');
       return {
         kind: 'weather', status: 'evidence',
+        weatherTemperatures: { kind: 'forecast', date: request.date, celsius: displayed.map((point: any) => point.data.instant.details.air_temperature) },
         evidenceText: `MET Norway 模型更新时间 ${properties.meta.updated_at}；${request.date} 仅列实际覆盖时点：${text}`,
         sources: [source('MET Norway / CC BY 4.0', url.href, forecast.retrievedAt, { kind: 'forecast', value: first, verbatim: first }), osm, copyright],
         limitation: '这是模式预报，仅列已有时点，不代表全天完整覆盖或实际观测。',
