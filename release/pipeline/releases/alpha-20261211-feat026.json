@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "releaseId": "alpha-20261211-feat026",
+  "channel": "alpha",
+  "candidateId": "dsh-livestream-workbench",
+  "contract": "workbench-1",
+  "pluginVersion": "0.0.1",
+  "sourceCommit": "89d80fdf58483035018c00b27ed183e5f1158355",
+  "publicSourceCommit": "89d80fdf58483035018c00b27ed183e5f1158355",
+  "sourceRef": "refs/tags/alpha-20261211-feat026",
+  "archiveSha256": "7bea0f28d5cfbed960392a98f8117be2cd6beba388adfc61a0c022b82c21785f",
+  "installIdentity": "95e76a1d9983d1a13d803133ef95264930781a98b30fca37ad8f8fe4d133ee37",
+  "status": "prerelease",
+  "previousPublishedAlpha": {
+    "tag": "alpha-20261207-feat024",
+    "archiveSha256": "c1d3eb6147ac7c4a9033131b893df41d996b63d1d6de74bc9bb9ffecc1611dad",
+    "installIdentity": "35025e704e50abfd360e22e3f1a1f6129ba9d6e2ee84835d4603e8afd5c6bacc"
+  },
+  "coldSmoke": {
+    "installation": "passed",
+    "hostAndStage": "passed",
+    "rollback": "passed"
+  }
+}

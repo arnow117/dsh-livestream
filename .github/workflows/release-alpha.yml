@@ -1,7 +1,7 @@
 # 发布守卫工作流。
 #
 # 渠道政策（见 release/pipeline/README.md 与 CHANNEL.md）：
-#   - alpha 渠道以公开 GitHub Pre-release 分发安装归档（tag alpha-20261129-r2）。
+#   - alpha 渠道以公开 GitHub Pre-release 分发安装归档。
 #   - 本工作流不构建、不上传任何安装件工件：打包只在持有打包输入
 #     （assets.json 所列组件）的维护者环境本地执行。
 #   - 工作流只做三类只读检查：发布台账校验、源码可构建性冒烟（产物在本
@@ -39,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # 台账引用历次发行提交
       - uses: actions/setup-node@v4
         with:
           node-version: 22
