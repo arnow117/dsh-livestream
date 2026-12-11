@@ -40,3 +40,20 @@ describe('which viewer she means', () => {
     expect(look('703007996')).toMatchObject({ kind: 'found', how: 'unseen-uid' });
   });
 });
+
+
+describe('example viewer identity', () => {
+  it('never resolves an example as a platform user, even for a numeric original ID', () => {
+    const sample: LiveEvent = { ...chat({ id: 'example:room:123', name: '同名' }), origin: 'example', example: { roomId: 'room', viewerId: '123', eventId: 'raw-1' } };
+    const real = chat({ id: '123', name: '同名' });
+    const find = (who: string, input: LiveEvent[]) => lookupViewer(who, input, { simulatedPrefix: 'sim-' });
+    expect(find('example:room:123', [sample])).toMatchObject({ kind: 'example' });
+    expect(find('123', [sample])).toMatchObject({ kind: 'example' });
+    expect(find('同名', [sample, real])).toMatchObject({ kind: 'ambiguous' });
+    const collision = find('123', [sample, real]);
+    expect(collision).toMatchObject({ kind: 'ambiguous' });
+    expect(lookupProblem('123', collision as never)).toContain('platform:123');
+    expect(find('platform:123', [sample, real])).toMatchObject({ kind: 'found', uid: '123' });
+    expect(find('123', [real])).toMatchObject({ kind: 'found', uid: '123' });
+  });
+});

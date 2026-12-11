@@ -1,16 +1,24 @@
+import { DesignHandle, designEditing, useDesignDrag, useDesignEditTarget } from './designEdit';
 /**
  * 舞台挂件：每个只管一件事，只读 store 里的状态。样式类名（ls-*）和 CSS 变量就是模板能改的全部，
  * 模板的 style.css 可以盖掉这里的任何一条（见 stage/stage.css）。
  */
 
-import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { CharacterManifest, StageLiveEvent, StageOrder, StageUser } from './protocol';
-import { assetUrl, dropAlert, energy, riceOf, getState, litChars, mediaUrl, preview, reportMedia, subscribe, type Alert, type ReplyItem, type StageState } from './store';
+import { assetUrl, dropAlert, energy, getState, litChars, mediaUrl, preview, riceOf, reportMedia, subscribe, type Alert, type ReplyItem, type StageState } from './store';
+import { brandOf, designAssetUrl, designOf, forcedStageScene, lookOf, waitingPuppetRect } from './layout';
+import { characterSlotOf, isVideoType, type AssetSlot, type AssetType } from '../shared/stageDesign';
+import { TrialGame, TrialVideo, createPcMediaSource, mediaErrorMessage, useLocalStageSnapshot, type MediaStreamSource } from './pcMedia';
+import { PuppetCharacter } from './PuppetCharacter';
 import { giftTier } from './triggers';
 
 export function useStage(): StageState {
   return useSyncExternalStore(subscribe, getState);
 }
+
+/** 非真实平台输入在舞台上的来源标签：模拟观众与示例来源各自可辨。 */
+const ORIGIN_TEXT: Record<'simulated' | 'example', string> = { simulated: '模拟', example: '示例' };
 
 /** 值变成空以后再留 ms 毫秒（给退场动画）：返回 [还显示的值, 是不是在退场] */
 export function useLinger<T>(value: T | null, ms: number): [T | null, boolean] {
@@ -23,11 +31,15 @@ export function useLinger<T>(value: T | null, ms: number): [T | null, boolean] {
   return value !== null ? [value, false] : [kept, kept !== null];
 }
 
-/** 角色包里的小插画（character.json 的 art）：没有返回 null，挂件就不画 */
+/**
+ * 角色包里的小插画（character.json 的 art）：没有返回 null，挂件就不画。
+ * 「简洁」外观一个角色包素材都不要：这里统一挡住，等待和直播画面不发起任何鲸鱼图片/动画请求。
+ */
 export function useArt(name: string): string | null {
-  const { character } = useStage();
-  const file = character?.art?.[name];
-  return character && file ? assetUrl('characters', character.id, file) : null;
+  const state = useStage();
+  if (lookOf(state) !== 'pack') return null;
+  const file = state.character?.art?.[name];
+  return state.character && file ? assetUrl('characters', state.character.id, file) : null;
 }
 
 /** 角色的小插画：图片，或者带透明通道的循环动图（.webm）；文件缺了就不画（不出现破图标） */
@@ -50,12 +62,85 @@ function Halo() {
 
 // ── 角色 ─────────────────────────────────────────────
 
+/** 主人上传的素材渲染：图片直接显示，视频静音循环播；加载失败时 onFailed 让调用方回退 */
+export function SlotMedia({ src, type, className, onFailed }: { src: string; type: AssetType; className?: string; onFailed?: () => void }) {
+  if (isVideoType(type)) {
+    return <video className={className ? `${className} ls-anim` : 'ls-anim'} src={src} autoPlay loop muted playsInline onError={onFailed} />;
+  }
+  return <img className={className} src={src} alt="" onError={onFailed} />;
+}
+
+/**
+ * 主人配置的角色素材槽：配了待机/说话素材时按说话状态切换（没配说话素材就一直用待机素材），
+ * 加载失败回退到角色包或占位；「简洁」空槽用中性占位，不请求任何角色包素材。
+ */
+function DesignCharacter({ fallback }: { fallback: () => React.ReactNode }) {
+  const state = useStage();
+  const design = designOf(state);
+  const name = brandOf(state).displayName;
+  // 嘉宾说话时她不动嘴（跟两个包渲染器同一规则）
+  const line = state.line?.speaker ? null : state.line;
+  // 槽位选择与编辑器参考预览共用 characterSlotOf：发言且配了说话素材用说话槽，否则跟随待机槽
+  const slot: AssetSlot = characterSlotOf(design.assets, !!line);
+  const url = designAssetUrl(design, slot);
+  const type = design.assets[slot]?.type;
+  const [broken, setBroken] = useState(false);
+  useEffect(() => setBroken(false), [url]);
+  if (url && type && !broken) {
+    return (
+      <div className={`ls-character ls-character-design${line ? ' ls-speaking' : ''}`}>
+        <SlotMedia src={url} type={type} className="ls-design-media" onFailed={() => setBroken(true)} />
+      </div>
+    );
+  }
+  if (broken) {
+    return (
+      <div className={`ls-character ls-character-design${line ? ' ls-speaking' : ''}`}>
+        <span className="ls-media-error" role="status">角色素材加载失败，已回退{lookOf(state) === 'plain' ? '占位' : '角色包'}</span>
+        {fallback()}
+      </div>
+    );
+  }
+  if (lookOf(state) === 'plain') {
+    return (
+      <div className="ls-character ls-character-plain">
+        <div className="ls-plain-avatar" data-speaking={line ? 'true' : undefined}><span>{[...name][0] ?? '她'}</span></div>
+      </div>
+    );
+  }
+  return <>{fallback()}</>;
+}
+
 export function Character() {
-  const { character } = useStage();
+  const state = useStage();
+  const { character } = state;
+  const { assets } = designOf(state);
+  const hasCustom = !!assets.idle || !!assets.speaking;
+  if (!character && !hasCustom) return null;
+  if (hasCustom || lookOf(state) === 'plain') return <DesignCharacter fallback={() => <PackCharacter character={character} />} />;
+  return <PackCharacter character={character} />;
+}
+
+/** 角色包渲染器（骨骼动画 / clips / 立绘）；没有可用包时不画 */
+export function PackCharacter({ character }: { character: CharacterManifest | null }) {
   if (!character) return null;
+  // 骨骼动画优先；资产加载失败回退 clips（原版基线，puppet 字段随包带着）
+  if (character.puppet) return <PuppetOrFallback character={character} />;
   if (character.renderer === 'clips' && character.clips) return <ClipCharacter character={character} />;
   if (character.renderer === 'image' && character.image) return <ImageCharacter character={character} />;
   return null;
+}
+
+/** puppet 加载失败时切回 clips；切回后不再回来（本页生命周期内资产是死的） */
+function PuppetOrFallback({ character }: { character: CharacterManifest }) {
+  const [puppetFailed, setPuppetFailed] = useState(false);
+  const onFailed = useCallback(() => setPuppetFailed(true), []);
+  if (puppetFailed) {
+    if (character.renderer === 'clips' && character.clips) return <ClipCharacter character={character} />;
+    if (character.renderer === 'image' && character.image) return <ImageCharacter character={character} />;
+    return null;
+  }
+  return <PuppetCharacter character={character} onFailed={onFailed} />;
 }
 
 /**
@@ -381,8 +466,11 @@ function paginate(chars: string[], max: number): Array<[number, number]> {
 export const SUBTITLE_LINGER_MS = 2600;
 
 export function Subtitle({ options }: { options?: Record<string, unknown> }) {
-  const { line, character, reply } = useStage();
-  const [shown, ended] = useLinger(line, SUBTITLE_LINGER_MS);
+  const state = useStage();
+  const { line, reply } = state;
+  const displayName = brandOf(state).displayName;
+  const [lingered, ended] = useLinger(line, SUBTITLE_LINGER_MS);
+  const shown = !line && lingered?.managed ? null : lingered;
   const chars = useMemo(() => [...(shown?.text ?? '')], [shown?.text]);
   const [lit, setLit] = useState({ id: '', n: 0 });
   useEffect(() => {
@@ -408,8 +496,8 @@ export function Subtitle({ options }: { options?: Record<string, unknown> }) {
   const color = `var(--ls-sub-${(hashOf(shown.id) % SUB_COLORS) + 1})`;
   const mark = MOOD_MARK[shown.mood];
   return (
-    <div className={`ls-subtitle${ended ? ' ls-ended' : ''}${quoted ? ' ls-quoting' : ''}`} key={shown.id} data-mood={shown.mood || undefined} style={{ '--ls-sub': color } as React.CSSProperties}>
-      <span className="ls-speaker">{!ended && <Voice />}{shown.speaker ?? character?.name ?? ''}{mark && <i className="ls-mood-mark">{mark}</i>}</span>
+    <div className={`ls-subtitle${ended ? ' ls-ended' : ''}${quoted ? ' ls-quoting' : ''}`} key={shown.id} data-managed-say={shown.managed ? shown.id : undefined} data-mood={shown.mood || undefined} style={{ '--ls-sub': color } as React.CSSProperties}>
+      <span className="ls-speaker">{!ended && <Voice />}{shown.speaker ?? displayName}{mark && <i className="ls-mood-mark">{mark}</i>}</span>
       {quoted && (
         <div className="ls-quote" key={quoted.key}>
           <Avatar user={quoted.event.user} />
@@ -476,7 +564,7 @@ export function Chat({ options }: { options?: Record<string, unknown> }) {
             <div key={row.id} className={`ls-chat-row${focused ? ' ls-focused' : ''}${user.guard ? ` ls-row-guard ls-row-guard-${user.guard}` : ''}`}>
               <Avatar user={user} />
               <div className="ls-chat-body">
-                <div className="ls-chat-name"><Badge user={user} /><span className="ls-name">{user.name}</span>{focused && <em className="ls-replying"><Voice />正在回你</em>}</div>
+                <div className="ls-chat-name"><Badge user={user} /><span className="ls-name">{user.name}</span>{row.event.origin && <em className="ls-origin">{ORIGIN_TEXT[row.event.origin]}</em>}{focused && <em className="ls-replying"><Voice />正在回你</em>}</div>
                 {row.event.sticker ? <img className="ls-sticker" src={row.event.sticker} referrerPolicy="no-referrer" alt={row.event.text} /> : <div className="ls-chat-text">{row.event.text}</div>}
               </div>
             </div>
@@ -489,13 +577,18 @@ export function Chat({ options }: { options?: Record<string, unknown> }) {
 
 // ── 游戏画面 ─────────────────────────────────────────
 
-/**
- * 她在直播里玩的游戏的画面位。网页画面直接放在这里；游戏窗口（Minecraft 的摄像机客户端）由 OBS 抓来叠在这一块上，
- * 这里只留一个底（窗口还没出来时观众看到的就是这个）
- */
 export function Game() {
-  const { game, gameStatus, character } = useStage();
-  const name = character?.name ?? '她';
+  const state = useStage();
+  const { trial } = useLocalStageSnapshot();
+  // 本地试播（T002）：游戏位显示随包示例（sandbox iframe），正式游戏 iframe 卸载；
+  // 试播其他类型时正式游戏渲染也整体卸载（渲染层隔离，正式 store 不受影响）
+  if (trial.state !== 'idle') return trial.kind === 'game' ? <TrialGame /> : <div className="ls-game" />;
+  return <OfficialGame state={state} />;
+}
+
+function OfficialGame({ state }: { state: StageState }) {
+  const { game, gameStatus } = state;
+  const name = brandOf(state).displayName;
   return (
     <div className={`ls-game${game && 'window' in game ? ' ls-game-window' : ''}`}>
       {game && 'url' in game
@@ -530,7 +623,8 @@ export function Board({ options }: { options?: Record<string, unknown> }) {
     const timer = setInterval(() => setPage((p) => (p + 1) % pages.length), seconds * 1000);
     return () => clearInterval(timer);
   }, [pages, seconds]);
-  if (!pages.length) return null;
+  // 编辑器预览没有真实告示内容时给稳定占位，让挂件可见、可抓取编辑；正式舞台照常不画
+  if (!pages.length) return designEditing ? <div className="ls-board ls-design-placeholder">告示板占位（暂无内容）</div> : null;
   const [heading, ...items] = pages[page % pages.length];
   const title = options?.title === undefined ? '告示板' : options.title;
   return (
@@ -577,7 +671,7 @@ export function Orders({ options }: { options?: Record<string, unknown> }) {
 function eventText(e: StageLiveEvent): string {
   switch (e.kind) {
     case 'chat': case 'superchat': return e.text;
-    case 'gift': return `送出 ${e.gift} ×${e.count}`;
+    case 'gift': return `送出 ${e.gift} ×${e.count}${e.valueKnown === false ? '（金额未知）' : ''}`;
     case 'membership': return `开通了${e.level}`;
     case 'follow': return '关注了直播间';
     case 'enter': return '进入直播间';
@@ -591,7 +685,7 @@ function ReplyCard({ item, i }: { item: ReplyItem; i: number }) {
     <div className={`ls-reply-card ls-reply-${e.kind}${e.kind === 'superchat' ? ` ls-sc-${scTier(e.yuan)}` : ''}`} style={{ '--i': i } as React.CSSProperties}>
       <Avatar user={e.user} />
       <div className="ls-reply-body">
-        <div className="ls-reply-name"><Badge user={e.user} /><span className="ls-name">{e.user.name}</span>{e.kind === 'superchat' && <b className="ls-reply-price">¥{e.yuan}</b>}</div>
+        <div className="ls-reply-name"><Badge user={e.user} /><span className="ls-name">{e.user.name}</span>{e.origin && <em className="ls-origin">{ORIGIN_TEXT[e.origin]}</em>}{e.kind === 'superchat' && <b className="ls-reply-price">¥{e.yuan}</b>}</div>
         {e.kind === 'chat' && e.sticker
           ? <img className="ls-sticker" src={e.sticker} referrerPolicy="no-referrer" alt={e.text} />
           : <p className={said ? undefined : 'ls-reply-act'}>{eventText(e)}</p>}
@@ -602,14 +696,16 @@ function ReplyCard({ item, i }: { item: ReplyItem; i: number }) {
 
 /** 她正在回应的那几位观众和他们说的话：热闹的时候那条弹幕早滚出弹幕列表了 */
 export function Reply({ options }: { options?: Record<string, unknown> }) {
-  const { reply, replySeq, character } = useStage();
+  const state = useStage();
+  const { reply, replySeq } = state;
   const current = useMemo(() => (reply.length ? { items: reply, seq: replySeq } : null), [reply, replySeq]);
   const [shown, leaving] = useLinger(current, 450);
-  if (!shown) return null;
+  // 编辑器预览没有回应事件时给稳定占位（正式舞台照常不画）
+  if (!shown) return designEditing ? <div className="ls-reply ls-design-placeholder">她在回占位（暂无回应）</div> : null;
   const items = shown.items.slice(-Number(options?.max ?? 3));
   return (
     <div className={`ls-reply${leaving ? ' ls-leaving' : ''}`} key={shown.seq}>
-      <div className="ls-reply-tag"><Voice />{character?.name ?? '她'}在回</div>
+      <div className="ls-reply-tag"><Voice />{brandOf(state).displayName}在回</div>
       {items.map((item, i) => <ReplyCard key={item.key} item={item} i={i} />)}
     </div>
   );
@@ -677,7 +773,7 @@ function AlertCard({ alert }: { alert: Alert }) {
         <div className={`ls-alert ls-gift ls-gift-${size}${size !== 'small' ? ' ls-big' : ''}${out}`}>
           {size === 'huge' && <i className="ls-rays" />}
           <Avatar user={e.user} />
-          <div className="ls-gift-text"><b>{e.user.name}</b><span>送出 <strong>{e.gift}</strong></span></div>
+          <div className="ls-gift-text"><b>{e.user.name}</b><span>送出 <strong>{e.gift}</strong>{e.valueKnown === false ? '（金额未知）' : null}</span></div>
           <span className="ls-gift-icon"><GiftIcon /></span>
           <em className="ls-combo" key={e.count}>×{e.count}</em>
           {size !== 'small' && giftArt && <ArtImg className="ls-alert-art" src={giftArt} />}
@@ -722,7 +818,13 @@ export function Alerts({ options }: { options?: Record<string, unknown> }) {
     const rest = alerts.filter((a) => a.event.kind !== 'enter');
     return [...rest, ...enters.slice(-1)].slice(-Number(options?.max ?? 4));
   }, [alerts]);
-  return <div className="ls-alerts">{shown.map((a) => <AlertCard key={a.key} alert={a} />)}</div>;
+  return (
+    <div className="ls-alerts">
+      {shown.map((a) => <AlertCard key={a.key} alert={a} />)}
+      {/* 无事件时容器高度为 0、抓不到：编辑器预览给稳定占位（正式舞台不画） */}
+      {designEditing && !shown.length && <div className="ls-design-placeholder">提醒占位（暂无事件）</div>}
+    </div>
+  );
 }
 
 // ── 状态 ─────────────────────────────────────────────
@@ -731,16 +833,18 @@ const BRAIN_TEXT = { off: '', listening: '在听弹幕', thinking: '正在想…
 
 /** options.room：最前面加一块「××的直播间」名牌 */
 export function Status({ options }: { options?: Record<string, unknown> }) {
-  const { brain, brainDetail, online, onAir, character, connected, line } = useStage();
+  const state = useStage();
+  const { brain, brainDetail, online, onAir, connected, line } = state;
+  const brand = brandOf(state);
   // 嘉宾在说话：写嘉宾，不写她
   const guest = line?.speaker;
   return (
     <div className={`ls-status ls-brain-${brain}`}>
-      {options?.room ? <span className="ls-room">{typeof options.room === 'string' ? options.room : `${character?.name ?? ''}的直播间`}</span> : null}
+      {options?.room ? <span className="ls-room">{typeof options.room === 'string' ? options.room : brand.roomTitle}</span> : null}
       <span className={`ls-live${onAir ? ' ls-on' : ''}`}><i />{onAir ? 'LIVE' : '准备中'}</span>
       {online !== undefined && <span className="ls-online"><EyeIcon />{online}<small>人在看</small></span>}
       {guest ? <span className="ls-brain ls-brain-guest" key="guest"><i className="ls-brain-icon"><b /><b /><b /></i>{guest}在说话</span>
-        : brain !== 'off' && <span className="ls-brain" key={brain}><i className="ls-brain-icon"><b /><b /><b /></i>{character?.name ?? ''}{brain === 'thinking' && brainDetail ? brainDetail : BRAIN_TEXT[brain]}</span>}
+        : brain !== 'off' && <span className="ls-brain" key={brain}><i className="ls-brain-icon"><b /><b /><b /></i>{brand.displayName}{brain === 'thinking' && brainDetail ? brainDetail : BRAIN_TEXT[brain]}</span>}
       {!connected && <span className="ls-offline">舞台没连上</span>}
     </div>
   );
@@ -824,20 +928,57 @@ function useClock(): string {
 }
 
 function Waiting() {
-  const { character, online } = useStage();
-  const bg = useArt('waiting');
-  const sticker = useArt('sleep');
+  const state = useStage();
+  const { online, character } = state;
+  const brand = brandOf(state);
+  const design = designOf(state);
+  const waitingDesign = design.layout.widgets?.waiting;
+  const editTarget = useDesignEditTarget();
+  const editable = designEditing && editTarget === 'widgets';
+  const waitingDrag = useDesignDrag('waiting', waitingDesign);
+  const canvas = state.template?.canvas ?? [1920, 1080];
+  const waitingStyle: React.CSSProperties | undefined = waitingDesign ? { left: waitingDesign.rect.x * canvas[0], top: waitingDesign.rect.y * canvas[1], width: waitingDesign.base.w * canvas[0], height: waitingDesign.base.h * canvas[1], transform: `scale(${waitingDesign.rect.w / waitingDesign.base.w}, ${waitingDesign.rect.h / waitingDesign.base.h})`, transformOrigin: '0 0', animation: 'none' } : undefined;
+  // Hook 顺序必须恒定：主人上传的等待封面有无切换时不能增减 useArt 调用
+  // （有封面时不请求角色包素材；封面加载失败回退到角色包等待画或无插画）。
+  const cover = designAssetUrl(design, 'waitingCover');
+  const packBg = useArt('waiting');
+  const cleanBg = useArt('waiting-clean');
+  const packSticker = useArt('sleep');
   const time = useClock();
-  const name = character?.name ?? '她';
+  const [coverFailed, setCoverFailed] = useState(false);
+  useEffect(() => setCoverFailed(false), [cover]);
+  // 活值勤（未开播/零语音的等待画面）：角色带骨骼 + 等待摆位 + 干净背景时，
+  // 右侧直接播值勤循环，不再用烤了角色的静态合成图（避免一静一动两个她重影）。
+  // 优先级不变：主人封面 > 活值勤 > 静态合成图 > 无插画；骨骼资产加载失败退回静态图。
+  const [puppetFailed, setPuppetFailed] = useState(false);
+  useEffect(() => setPuppetFailed(false), [character?.id, cleanBg]);
+  const puppetRect = character?.puppet?.waiting ? waitingPuppetRect(character.puppet.size, character.puppet.waiting) : null;
+  const coverShown = !!cover && !coverFailed;
+  const showPuppet = !!(character && puppetRect && cleanBg) && !puppetFailed && !coverShown;
+  const bg = coverShown ? cover : showPuppet ? cleanBg : packBg;
+  const sticker = coverShown ? null : packSticker;
   return (
     <div className="ls-scene ls-scene-waiting">
-      {bg && <ArtImg className="ls-scene-bg" src={bg} />}
-      <div className="ls-wait-card">
+      {showPuppet && puppetRect ? (
+        // 活值勤层：干净背景和角色同层同动画（kenburns 缓推一起动，脚下阴影不脱节）；
+        // 卡片仍在 DOM 后面，压在角色之上。数据均为画布像素，随舞台整体缩放。
+        <div className="ls-wait-live">
+          {bg && <img className="ls-scene-bg ls-wait-live-bg" src={bg} alt="" />}
+          <div className="ls-wait-puppet" style={{ left: puppetRect.left, top: puppetRect.top, width: puppetRect.width, height: puppetRect.height }}>
+            <PuppetCharacter character={character} onFailed={() => setPuppetFailed(true)} />
+          </div>
+        </div>
+      ) : (
+        bg && <SlotMedia src={bg} type={coverShown ? design.assets.waitingCover?.type ?? 'image/jpeg' : 'image/jpeg'} className="ls-scene-bg" onFailed={cover ? () => setCoverFailed(true) : undefined} />
+      )}
+      {cover && coverFailed && <span className="ls-media-error" role="status">等待封面加载失败，已回退默认画面</span>}
+      <div {...(editable ? waitingDrag : {})} data-design-target={editable ? "waiting" : undefined} className={`ls-wait-card${editable ? " ls-design-editable" : ""}`} style={waitingStyle}>
         {sticker && <ArtImg className="ls-wait-art" src={sticker} />}
-        <div className="ls-wait-room">{name}的直播间</div>
-        <div className="ls-wait-title">直播马上开始<i /><i /><i /></div>
-        <div className="ls-wait-hint">弹幕里叫「{name}」，她会回你哦</div>
+        <div className="ls-wait-room">{brand.roomTitle}</div>
+        <div className="ls-wait-title">{brand.waitingTitle}<i /><i /><i /></div>
+        <div className="ls-wait-hint">{brand.callout}</div>
         <div className="ls-wait-meta"><span>{time}</span>{online ? <span>{online} 人在等</span> : null}</div>
+        {editable && <DesignHandle />}
       </div>
     </div>
   );
@@ -845,12 +986,12 @@ function Waiting() {
 
 /** 直播中插件在更新：观众看到的是「更新中」，不是「马上开始」（直播没断，等一下就回来） */
 function Updating() {
-  const { character } = useStage();
+  const state = useStage();
   // 角色包里没有更新专用的画（art.updating）就借等待画面的；小人借敲电脑的那张
   const [updating, waiting, updatingSticker, laptop] = [useArt('updating'), useArt('waiting'), useArt('updating-sticker'), useArt('laptop')];
   const bg = updating ?? waiting;
   const sticker = updatingSticker ?? laptop;
-  const name = character?.name ?? '她';
+  const name = brandOf(state).displayName;
   return (
     <div className="ls-scene ls-scene-updating">
       {bg && <ArtImg className="ls-scene-bg" src={bg} />}
@@ -865,9 +1006,9 @@ function Updating() {
 }
 
 function Opening() {
-  const { character } = useStage();
+  const state = useStage();
   const kv = useArt('kv');
-  const name = character?.name ?? '';
+  const name = brandOf(state).displayName;
   return (
     <div className="ls-scene ls-scene-opening">
       <i className="ls-wipe ls-wipe-1" /><i className="ls-wipe ls-wipe-2" /><i className="ls-wipe ls-wipe-3" />
@@ -884,10 +1025,11 @@ function Opening() {
 }
 
 function Ending() {
-  const { character, stats, tokens } = useStage();
+  const state = useStage();
+  const { stats, tokens, endedAt } = state.endingSummary ?? { stats: state.stats, tokens: state.tokens, endedAt: Date.now() };
   const bg = useArt('ending');
   const sticker = useArt('wave');
-  const name = character?.name ?? '她';
+  const name = brandOf(state).displayName;
   const { grains } = riceOf(tokens);
   const names = stats.supporters.slice(0, 18);
   return (
@@ -897,7 +1039,7 @@ function Ending() {
         <div className="ls-end-title">今天的直播结束啦</div>
         <div className="ls-end-sub">谢谢大家陪{name}，下次见～</div>
         <div className="ls-end-stats">
-          <div><b>{duration(Date.now() - stats.startedAt)}</b><span>播了</span></div>
+          <div><b>{duration(endedAt - stats.startedAt)}</b><span>播了</span></div>
           <div><b>{stats.chats}</b><span>条弹幕</span></div>
           <div><b>{stats.viewers}</b><span>位观众</span></div>
           <div><b>{grains}</b><span>粒米饭</span></div>
@@ -916,26 +1058,79 @@ function Ending() {
 
 /** 画面最底下的滚动通知：主人在控制台写，出状况时告诉观众（卡了、在修、马上回来） */
 export function Notice() {
-  const { notice } = useStage();
-  if (!notice) return null;
+  const state = useStage();
+  const { notice } = state;
+  const layout = designOf(state).layout.widgets?.notice;
+  const editTarget = useDesignEditTarget();
+  // 滚动通知（z 60）会被过场整屏（z 100）盖住：盖住时同样不可编辑，与可见场景一致
+  const sceneCovered = useSceneOverlayShown();
+  const editable = designEditing && editTarget === 'widgets' && !sceneCovered;
+  const drag = useDesignDrag('notice', layout);
+  const canvas = state.template?.canvas ?? [1920, 1080];
+  const style: React.CSSProperties | undefined = layout ? { left: layout.rect.x * canvas[0], top: layout.rect.y * canvas[1], right: 'auto', bottom: 'auto', width: layout.base.w * canvas[0], height: layout.base.h * canvas[1], transform: `scale(${layout.rect.w / layout.base.w}, ${layout.rect.h / layout.base.h})`, transformOrigin: '0 0' } : undefined;
+  // 空通知不画；编辑器预览给稳定占位，让挂件可见、可抓取编辑
+  const shown = notice || (designEditing ? '滚动通知占位（主人在控制台写）' : '');
+  if (!shown) return null;
   // 字越多滚得越久：每个字大约 0.28 秒，最少 12 秒一轮
-  const seconds = Math.max(12, [...notice].length * 0.28 + 8);
+  const seconds = Math.max(12, [...shown].length * 0.28 + 8);
   return (
-    <div className="ls-notice">
+    <div {...(editable ? drag : {})} data-design-target={editable ? "notice" : undefined} className={`ls-notice${editable ? " ls-design-editable" : ""}`} style={style}>
       <b>通知</b>
-      <div className="ls-notice-track"><span key={notice} style={{ animationDuration: `${seconds}s` }}>{notice}</span></div>
+      <div className="ls-notice-track"><span key={shown} style={{ animationDuration: `${seconds}s` }}>{shown}</span></div>
+      {editable && <DesignHandle />}
     </div>
   );
 }
 
+// ── 过场整屏的真实可见性（编辑器装饰跟随实际场景）────────────────
+// Scene 是唯一的场景判定者（?scene= 强制、phase、控制台预览隐藏、退场 linger 都在这）。
+// 过场整屏盖住画布时（z 100 高过其余挂件和滚动通知），被盖住的挂件槽和滚动通知据此停用
+// 把手/虚线与指针、Tab 编辑——编辑行为与观众看到的画面一致；过场退场后自动恢复相应编辑目标。
+// 发布走 useLayoutEffect：同一帧提交内同步通知订阅方，编辑装饰不会闪出上一帧的旧状态。
+
+let sceneOverlayShown = false;
+const sceneOverlaySubscribers = new Set<() => void>();
+
+export function subscribeSceneOverlay(notify: () => void): () => void {
+  sceneOverlaySubscribers.add(notify);
+  return () => { sceneOverlaySubscribers.delete(notify); };
+}
+
+export function sceneOverlayShownNow(): boolean {
+  return sceneOverlayShown;
+}
+
+/** 过场整屏（等待/开场/更新/谢幕）此刻是否真的盖在画布上；退场淡出期间也算，淡完才放行 */
+export function useSceneOverlayShown(): boolean {
+  return useSyncExternalStore(subscribeSceneOverlay, sceneOverlayShownNow);
+}
+
+function publishSceneOverlay(shown: boolean): void {
+  if (sceneOverlayShown === shown) return;
+  sceneOverlayShown = shown;
+  for (const notify of sceneOverlaySubscribers) notify();
+}
+
 /** 整屏的过场（模板把它放在 0,0、和画布一样大，盖在最上面） */
 export function Scene() {
-  const { phase } = useStage();
+  const state = useStage();
+  const { phase } = state;
+  // 编辑器预览用 ?scene=waiting|live 只看过场或直播画面；没指定时维持原行为
+  const forced = forcedStageScene();
+  const shownPhase = forced ?? phase;
   // 「更新中」只在插件断了的时候出现，那时候图已经取不到了：平时先把它的图取进浏览器缓存
   const updatingArt = useArt('updating');
+  // 本地试播（T002）：试播覆盖过场，画出的布局位保持可见；退出/正式开播恢复过场
+  const { trial } = useLocalStageSnapshot();
   // 控制台里的小预览不盖等待画面：主人没开播时也要看得到这个主题开播后的样子（OBS 里照常是等待画面）
-  const hidden = phase === 'live' || (preview && phase === 'waiting');
-  const [shown, leaving] = useLinger(hidden ? null : phase, 700);
+  const hidden = trial.state !== 'idle' || shownPhase === 'live' || (!forced && preview && shownPhase === 'waiting');
+  const [shown, leaving] = useLinger(hidden ? null : shownPhase, 700);
+  // 真实可见性同步给被过场盖住的挂件（Placed/Notice 的编辑装饰）；卸载时按不可见复位
+  const overlayVisible = shown !== null;
+  useLayoutEffect(() => {
+    publishSceneOverlay(overlayVisible);
+    return () => publishSceneOverlay(false);
+  }, [overlayVisible]);
   return (
     <>
       {updatingArt && <img src={updatingArt} alt="" hidden />}
@@ -958,6 +1153,14 @@ const CATCHUP_SEC = 3;
  * options：duck（她说话时的音量，默认 0.25）、caption（顶上写片名，默认开）
  */
 export function Video({ options }: { options?: Record<string, unknown> }) {
+  const { trial } = useLocalStageSnapshot();
+  // 本地试播（T002）：视频位显示随包片段，正式 video 元素整体卸载；
+  // 试播其他类型时正式视频渲染也卸载（P1-8：退出后 OfficialVideo 重挂、按最新 media 重绑源）。
+  if (trial.state !== 'idle') return trial.kind === 'video' ? <TrialVideo /> : <div className="ls-video" />;
+  return <OfficialVideo options={options} />;
+}
+
+function OfficialVideo({ options }: { options?: Record<string, unknown> }) {
   const { media, line } = useStage();
   const ref = useRef<HTMLVideoElement>(null);
   const speaking = !!line;

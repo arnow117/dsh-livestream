@@ -1,0 +1,113 @@
+# 发布守卫工作流。
+#
+# 渠道政策（见 release/pipeline/README.md 与 CHANNEL.md）：
+#   - alpha 渠道以公开 GitHub Pre-release 分发安装归档。
+#   - 本工作流不构建、不上传任何安装件工件：打包只在持有打包输入
+#     （assets.json 所列组件）的维护者环境本地执行。
+#   - 工作流只做三类只读检查：发布台账校验、源码可构建性冒烟（产物在本
+#     job 内丢弃，只输出摘要哈希）、以及手动触发的发布归档下载回读校验
+#     （从已发布的 Release 资产下载后核对两级哈希与成员黑名单）。
+name: release-alpha-guard
+
+on:
+  push:
+    branches: ['release/**']
+    paths:
+      - 'release/pipeline/**'
+      - '.github/workflows/release-alpha.yml'
+  pull_request:
+    paths:
+      - 'release/pipeline/**'
+      - '.github/workflows/release-alpha.yml'
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: '已发布归档的下载 URL（Release 资产）'
+        required: true
+        type: string
+      release_id:
+        description: '台账 releaseId（缺省取 releases/ 里最新一条 alpha 记录）'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ledger:
+    name: 发布台账校验
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # 台账引用历次发行提交
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 校验 release/pipeline/releases/*.json
+        run: node release/pipeline/run-release.mjs ledger-check --repo .
+
+  build-source:
+    name: 源码构建冒烟（不产出制品）
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 安装依赖（公开来源）
+        run: pnpm install --frozen-lockfile
+      - name: 隔离构建 lib
+        working-directory: packages/dsh-livestream
+        env:
+          LC_ALL: en_US.UTF-8
+        run: |
+          D="$GITHUB_WORKSPACE/.release-guard-out"
+          DSH_LIVESTREAM_BUILD_OUT="$D" node build.mjs
+          (
+            cd "$D"
+            shasum -a 256 $(find . -type f | sort) | sed 's|  ./|  lib/|'
+          ) >> "$GITHUB_STEP_SUMMARY"
+      # 政策：此处不允许新增 upload-artifact / release 发布步骤；打包与发布
+      # 在维护者环境完成。构建产物仅用于本步骤成功性判断，job 结束即丢弃。
+
+  verify-release:
+    name: 发布归档下载回读校验（手动）
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 解析台账记录
+        id: record
+        run: |
+          node - "$INPUT_RELEASE_ID" <<'EOF' >> "$GITHUB_OUTPUT"
+          const fs = require('node:fs');
+          const dir = 'release/pipeline/releases';
+          const wanted = process.argv[2] || null;
+          const files = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort();
+          let picked = null;
+          for (const name of files) {
+            const record = JSON.parse(fs.readFileSync(`${dir}/${name}`, 'utf8'));
+            if (wanted ? record.releaseId === wanted : record.channel === 'alpha') picked = record;
+          }
+          if (!picked) throw new Error('台账里没有匹配的发布记录');
+          console.log(`id=${picked.releaseId}`);
+          console.log(`identity=${picked.installIdentity}`);
+          console.log(`archive_sha=${picked.archiveSha256}`);
+          EOF
+        env:
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+      - name: 下载发布归档
+        run: curl -fsSL --retry 3 -o /tmp/release-archive.tar.gz "${{ inputs.archive_url }}"
+      - name: 核对两级哈希与成员黑名单
+        run: |
+          node release/pipeline/run-release.mjs verify-package \
+            --archive /tmp/release-archive.tar.gz \
+            --expect-identity "${{ steps.record.outputs.identity }}" \
+            --expect-archive-sha256 "${{ steps.record.outputs.archive_sha }}"

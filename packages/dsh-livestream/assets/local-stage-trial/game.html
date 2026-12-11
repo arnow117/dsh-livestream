@@ -1,0 +1,104 @@
+<!doctype html>
+<!--
+  本地试播·游戏示例（REQ-023 / FEAT-020-T002）：随包交付的项目原创静态页面。
+  同页 HTML/CSS 动画，无脚本、无外部资源、无 referrer 依赖；以 sandbox="" iframe 渲染。
+  用于开播前在独立舞台窗口检查游戏布局的画面位：可辨识的示例棋盘、角色与状态指标。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>本地游戏示例</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; }
+  body {
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(160deg, #1d2333 0%, #263149 58%, #31405e 100%);
+    color: #f5f7fb;
+    display: grid;
+    grid-template: auto 1fr auto / auto 1fr;
+    gap: 12px;
+    padding: 16px;
+    overflow: hidden;
+  }
+  header { grid-column: 1 / 3; display: flex; align-items: baseline; gap: 12px; }
+  header b { font-size: 30px; letter-spacing: 2px; }
+  header em {
+    font-style: normal; font-size: 15px; color: #ffd76e;
+    border: 1px solid #ffd76e; border-radius: 999px; padding: 2px 12px;
+  }
+  .board {
+    width: min(58vh, 62%);
+    aspect-ratio: 1;
+    display: grid;
+    grid-template: repeat(6, 1fr) / repeat(6, 1fr);
+    border: 3px solid #46557750;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, .45);
+  }
+  .board i { background: #223052; position: relative; }
+  .board i:nth-child(2n) { background: #2b3b63; }
+  /* 棋盘上的示例棋子：CSS 动画循环走一格再回来 */
+  .board .piece {
+    position: absolute; inset: 18%;
+    background: radial-gradient(circle at 32% 30%, #ffd76e, #e78642 68%);
+    border-radius: 50%;
+    box-shadow: 0 4px 10px rgba(0, 0, 0, .5);
+    animation: piece-walk 7s ease-in-out infinite alternate;
+  }
+  /* 示例角色：站在棋盘旁的小旗手（纯 CSS 图形） */
+  .hero {
+    align-self: center; justify-self: center;
+    width: 132px; height: 220px; position: relative;
+    animation: hero-bounce 2.4s ease-in-out infinite;
+  }
+  .hero i { position: absolute; display: block; }
+  .hero .head { left: 42px; top: 8px; width: 48px; height: 48px; border-radius: 50%; background: #ffd9ac; }
+  .hero .body { left: 36px; top: 60px; width: 60px; height: 92px; border-radius: 22px; background: #4f8fd6; }
+  .hero .flag { left: 98px; top: 4px; width: 4px; height: 108px; background: #c9d4ee; }
+  .hero .flag::after {
+    content: ""; position: absolute; left: 4px; top: 0;
+    border-top: 16px solid transparent; border-bottom: 16px solid transparent;
+    border-left: 40px solid #e8637c; transform-origin: left center;
+    animation: flag-wave 1.6s ease-in-out infinite;
+  }
+  aside { display: grid; gap: 10px; align-content: start; }
+  .panel { background: #1b243b; border: 1px solid #46557766; border-radius: 12px; padding: 10px 14px; }
+  .panel h2 { font-size: 14px; color: #aeb9d6; font-weight: 600; margin-bottom: 6px; }
+  .panel p { font-size: 20px; font-weight: 700; }
+  .bar { height: 10px; border-radius: 999px; background: #10182c; overflow: hidden; margin-top: 6px; }
+  .bar b { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #7fd1c0, #4f8fd6); animation: hp-drain 9s ease-in-out infinite alternate; }
+  footer { grid-column: 1 / 3; display: flex; gap: 18px; font-size: 15px; color: #aeb9d6; }
+  footer b { color: #f5f7fb; }
+  /* 状态指标按 CSS 时间线变化，画面在采样区间内持续变化 */
+  @keyframes piece-walk { 0% { left: 0%; top: 0%; } 50% { left: 300%; top: 150%; } 100% { left: 0%; top: 300%; } }
+  @keyframes hero-bounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-10px); } }
+  @keyframes flag-wave { 0%, 100% { transform: scaleX(1); } 50% { transform: scaleX(.62); } }
+  @keyframes hp-drain { 0% { width: 82%; } 55% { width: 46%; } 100% { width: 78%; } }
+</style>
+</head>
+<body>
+  <header><b>本地游戏示例</b><em>试播样例 · 非真实游戏</em></header>
+  <div class="board" aria-hidden="true">
+    <i></i><i></i><i></i><i></i><i></i><i></i>
+    <i></i><i></i><i></i><i></i><i></i><i></i>
+    <i></i><i></i><i></i><i></i><i></i><i></i>
+    <i></i><i></i><i></i><i></i><i></i><i></i>
+    <i></i><i></i><i></i><i></i><i></i><i></i>
+    <i></i><i></i><i></i><i></i><i></i><i></i>
+    <span class="piece"></span>
+  </div>
+  <div class="hero" aria-hidden="true"><i class="head"></i><i class="body"></i><i class="flag"></i></div>
+  <aside>
+    <div class="panel"><h2>角色</h2><p>示例棋手 · LV 3</p></div>
+    <div class="panel"><h2>体力</h2><p>82 / 100</p><div class="bar"><b></b></div></div>
+    <div class="panel"><h2>回合</h2><p>第 12 回合 · 白天</p></div>
+  </aside>
+  <footer>
+    <span>状态：<b>巡逻中</b></span>
+    <span>任务：<b>把棋子走到对角</b></span>
+    <span>本页为<b>本地网页示例</b>：实际窗口游戏由 OBS 捕获并合成</span>
+  </footer>
+</body>
+</html>

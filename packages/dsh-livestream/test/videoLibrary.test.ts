@@ -52,6 +52,23 @@ describe('video library', () => {
 describe('show tells who played a video when it stops', () => {
   afterEach(() => vi.useRealTimers());
 
+  it('retires the playback and its notes when the on-air session is replaced', () => {
+    const show = new LiveShow({ push: async () => true, synthesize: async () => null }, { dataDir: mkdtempSync(join(tmpdir(), 'dsh-retire-video-')), names: ['角色'] });
+    const stop = vi.fn();
+    const done = vi.fn();
+    try {
+      show.goLive('old');
+      const { video } = show.playVideo({ bvid: 'BV1', title: '旧片', up: 'UP', url: 'x', fromSec: 0, untilSec: 100 }, { stop, between: vi.fn() } as any, done);
+      show.goLive('new');
+      expect(show.player.source(video.id)).toBeNull();
+      expect(stop).toHaveBeenCalledOnce();
+      expect(done).toHaveBeenCalledOnce();
+      show.player.report(video.id, 'ended');
+      expect((show as any).watch).toBeNull();
+      expect((show as any).priority.some((topic: any) => topic.kind === 'video' || topic.kind === 'watching')).toBe(false);
+    } finally { show.dispose(); }
+  });
+
   it('reports stopped, replaced and off-air ends', async () => {
     vi.useFakeTimers();
     const show = new LiveShow(

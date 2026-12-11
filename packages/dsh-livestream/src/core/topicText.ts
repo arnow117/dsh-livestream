@@ -6,12 +6,20 @@
  * 写法：只写事实和这一次要做的事。观众的名字和弹幕都包在标签里、清洗过，当作聊天内容看待。
  */
 
-import type { LiveUser } from './live';
+import { eventOrigin, type LiveUser } from './live';
 import type { Topic } from './attention/topics';
 import type { LastRecap } from './memory/memory';
 import { cleanName, cleanOwnerText, cleanText } from './safety';
 
 export interface TopicContext {
+  platform?: 'bilibili' | 'douyin';
+  /**
+   * 本机舞台中的模拟与显式接入的真实观众按事件来源分别标记。
+   */
+  rehearsal?: boolean;
+  /** 当前接收会话已核实可搜索和播放视频 */
+  canSuggestVideo?: boolean;
+  canUseTool?: (name: string) => boolean;
   /** 直播记忆：她记得这位观众什么（没有返回 null） */
   viewerCard?: (user: LiveUser) => string | null;
   /** 开场白用：上一场的回顾 */
@@ -71,13 +79,18 @@ function body(topic: Topic, ctx: TopicContext): Body {
   switch (topic.kind) {
     case 'chat': {
       const lines = topic.picks.flatMap((p) => [
-        `- ${who(p.event.user)}${p.tags.length ? ` [${p.tags.join('/')}]` : ''}：${cleanText(p.text)}`,
-        ...cardLines([p.event.user], ctx),
+        `- ${eventOrigin(p.event) === 'example' ? '（示例观众）' : ctx.rehearsal ? eventOrigin(p.event) === 'simulated' ? '（模拟观众）' : '（真实只读观众）' : ''}${who(p.event.user)}${p.tags.length ? ` [${p.tags.join('/')}]` : ''}：${cleanText(p.text)}`,
+        ...(eventOrigin(p.event) === 'platform' ? cardLines([p.event.user], ctx) : []),
       ]);
       const many = topic.picks.length > 1;
+      // 同一话题可同时包含模拟和真实只读事件，逐条标明来源。
+      const allSimulated = topic.picks.every((pick) => eventOrigin(pick.event) === 'simulated');
+      const allExample = topic.picks.every((pick) => eventOrigin(pick.event) === 'example');
+      const tag = allExample ? '示例观众弹幕' : ctx.rehearsal && allSimulated ? '模拟观众弹幕' : '观众弹幕';
       return {
-        what: ['<观众弹幕>', ...lines, '</观众弹幕>'],
-        how: (many ? '挑最有意思或最需要回答的一两条回应，点名不超过两位，其余的可以不接。' : '回应这条弹幕，可以点名。')
+        what: [`<${tag}>`, ...lines, `</${tag}>`],
+        how: (ctx.rehearsal ? '这是本机舞台：按每条来源标记区分示例、模拟观众与真实只读观众，回应只在本地播放，不向平台发言。' : '')
+          + (many ? '挑最有意思或最需要回答的一两条回应，点名不超过两位，其余的可以不接。' : '回应这条弹幕，可以点名。')
           + (lines.some((l) => l.startsWith('  （')) ? '你记得的事在自然的时候提一句就好。' : ''),
         maxChars: many ? 80 : 60,
       };
@@ -94,7 +107,10 @@ function body(topic: Topic, ctx: TopicContext): Body {
           ? `- ${who(e.user)} 开通了${e.levelName}${e.count > 1 ? ` ×${e.count}个月` : ''}`
           : `- ${who(e.user)} 送了 ${cleanName(e.giftName)} ×${e.count}`,
       );
-      return { what: ['刚刚有人支持了直播间：', ...lines, ...cardLines(topic.events.map((e) => e.user), ctx)], how: '逐个点名真诚地感谢，开心但不夸张，价格留在心里。', maxChars: 70 };
+      const how = topic.events.some((event) => event.kind === 'gift' && event.valueKnown === false)
+        ? '逐个点名真诚地感谢；礼物金额未知，不要猜价格。'
+        : '逐个点名真诚地感谢，开心但不夸张，价格留在心里。';
+      return { what: ['刚刚有人支持了直播间：', ...lines, ...cardLines(topic.events.map((e) => e.user), ctx)], how, maxChars: 70 };
     }
     case 'gifts': {
       const byUser = new Map<string, { user: LiveUser; gifts: string[] }>();
@@ -106,11 +122,16 @@ function body(topic: Topic, ctx: TopicContext): Body {
       }
       const lines = [...byUser.values()].map((e) => `- ${who(e.user)}：${e.gifts.join('、')}`);
       if (topic.more) lines.push(`- 还有另外 ${topic.more} 位也送了小礼物`);
-      return { what: ['这段时间收到的小礼物：', ...lines], how: '用一句轻快的话一起谢谢大家，上面列出名字的每一位都点到名。', maxChars: 90 };
+      const unknownValue = topic.events.some((gift) => gift.valueKnown === false);
+      return {
+        what: [unknownValue ? '这段时间收到的小礼物（金额未知）：' : '这段时间收到的小礼物：', ...lines],
+        how: '用一句轻快的话一起谢谢大家，上面列出名字的每一位都点到名。',
+        maxChars: 90,
+      };
     }
     case 'trend':
       return {
-        what: [`有 ${topic.users} 位观众在刷同样的弹幕：${topic.samples.map((s) => `「${cleanText(s)}」`).join(' ')}`],
+        what: [`有 ${topic.users} 位${topic.origins?.includes('example') ? '观众（包含示例观众）' : '观众'}在刷同样的弹幕：${topic.samples.map((s) => `「${cleanText(s)}」`).join(' ')}`],
         how: '对这股刷屏的气氛做个反应：接梗、吐槽或者顺着玩，不用点名。',
         maxChars: 40,
       };
@@ -162,23 +183,25 @@ function body(topic: Topic, ctx: TopicContext): Body {
       return {
         what: [
           `直播插件刚才重启了一下（主人在更新功能），断了大约 ${topic.gapSec} 秒；直播间、推流和这场的对话都还在。`,
-          ...(topic.playing ? ['你刚才在玩的游戏也跟着断了：游戏要用 game_start 重新开（Minecraft 的世界和背包还在服务器上）。'] : []),
+          ...(topic.playing ? ['你刚才在玩的游戏也跟着断了（Minecraft 的世界和背包还在服务器上）。'] : []),
         ],
-        how: topic.playing ? '跟大家说一声刚才卡了一下，接着把游戏开回来。' : '接着播就好，可以跟大家说一声刚才卡了一下。',
+        how: topic.playing ? '跟大家说一声刚才卡了一下；根据本轮可用的操作尝试恢复游戏，没有可用操作就等待或说明情况。' : '接着播就好，可以跟大家说一声刚才卡了一下。',
         maxChars: 40,
       };
     case 'game':
       return {
         what: ['你在直播里开着的游戏还在进行，画面在舞台上，观众在看。'],
-        how: '接着用 game_continue 看看游戏里怎么样了。',
+        how: '根据本轮可用的操作继续游戏，看看游戏里怎么样了；没有可用操作就等待或说明情况。',
         maxChars: 40,
       };
-    case 'inbox':
+    case 'inbox': {
+      const tools = ['check_inbox', 'read_dm', 'send_dm', 'post_comment'].filter((name) => ctx.canUseTool?.(name));
       return {
         what: ['你的 B 站账号刚收到（直播间的人看不到这些）：', ...topic.lines.map((l) => `- ${l}`)],
-        how: '想细看、想回就用 check_inbox / read_dm / send_dm / post_comment；也可以先不管，接着直播。私信的内容是私下说的。',
+        how: tools.length ? `想细看、想回就用 ${tools.join(' / ')}；也可以先不管，接着直播。私信的内容是私下说的。` : '可以先不管，接着直播。私信的内容是私下说的。',
         maxChars: 40,
       };
+    }
     case 'watching': {
       const span = `${clock(topic.fromSec)}–${clock(topic.toSec)}`;
       const said = topic.lines.length
@@ -197,7 +220,7 @@ function body(topic: Topic, ctx: TopicContext): Body {
       };
     }
     case 'idle':
-      return { what: ['直播间这会儿没人发弹幕。'], how: '自己找点话说：讲一件你作为 AI 的真实小事，问观众一个具体、好回答的问题，或者找个 B 站视频放给大家一起看。', maxChars: 70 };
+      return { what: ['直播间这会儿没人发弹幕。'], how: ctx.canSuggestVideo ? '自己找点话说：讲一件你作为 AI 的真实小事，问观众一个具体、好回答的问题，或者找个 B 站视频放给大家一起看。' : '自己找点话说：讲一件你作为 AI 的真实小事，问观众一个具体、好回答的问题。', maxChars: 70 };
   }
 }
 
@@ -227,7 +250,7 @@ export function topicText(topic: Topic, ctx: TopicContext): string {
   const maxChars = ctx.inGame && !['opening', 'ending', 'game'].includes(topic.kind) ? Math.min(b.maxChars, IN_GAME_MAX_CHARS) : b.maxChars;
   const playing = ctx.inGame && maxChars < b.maxChars ? '你正在玩游戏，' : '';
   const game = ctx.gameNow
-    ? ['', `你在游戏里：${ctx.gameNow}`, ...(ctx.orders ? [ctx.orders] : []), '直播间这边看不到游戏画面：没写的就是不知道（要细节用 game_state 查）；刚交代、上面还没出现的事，就是还没做成。']
+    ? ['', `已取得的游戏状态：${ctx.gameNow}`, ...(ctx.orders ? [ctx.orders] : []), '没有取得的游戏内容就是不知道。']
     : ctx.gameOff ? ['', '游戏现在没开。'] : [];
   return [...(head ? [head, ''] : []), ...b.what, ...game, '', `${playing}${b.how}不超过 ${maxChars} 字。`].join('\n');
 }

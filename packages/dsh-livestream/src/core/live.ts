@@ -3,7 +3,24 @@
  * 下游（注意力、记忆、舞台、控制台）只认这一套，不关心来自哪个平台。
  */
 
-export type LivePlatform = 'bilibili';
+export type LivePlatform = 'bilibili' | 'douyin';
+
+/**
+ * 事件来源（FEAT-023）：真实平台订阅、本机模拟观众、本地示例来源。
+ *
+ * 缺省按 'platform' 解释——只有宿主自己注入的输入才带其它取值。这样平台适配器
+ * 不必改动，而下游（话题、能力说明、界面）能分清「这条弹幕来自真实观众还是
+ * 本机模拟」，模拟输入因此不能当作真实观众身份或真实来源证明。
+ */
+export type LiveEventOrigin = 'platform' | 'simulated' | 'example';
+
+/** 缺省来源：真实平台订阅。 */
+export const PLATFORM_ORIGIN: LiveEventOrigin = 'platform';
+
+/** 事件的来源判定；未标注的按真实平台处理。 */
+export function eventOrigin(event: { origin?: LiveEventOrigin }): LiveEventOrigin {
+  return event.origin ?? PLATFORM_ORIGIN;
+}
 
 export interface LiveUser {
   /** 平台内的用户 id；平台隐藏身份时为空串 */
@@ -24,6 +41,10 @@ interface LiveEventBase {
   /** 同一条事件的稳定 id：礼物连击合并后仍沿用第一条的 id */
   id: string;
   platform: LivePlatform;
+  /** 来源标记：缺省按真实平台处理；模拟与示例输入必须显式标注 */
+  origin?: LiveEventOrigin;
+  /** 原始示例身份；绝不作为平台身份或发送凭据。 */
+  example?: { roomId: string; viewerId: string; eventId: string };
   /** 毫秒时间戳 */
   ts: number;
   user: LiveUser;
@@ -46,6 +67,7 @@ export interface LiveGiftEvent extends LiveEventBase {
   count: number;
   /** 折合人民币（元）；免费礼物为 0 */
   valueYuan: number;
+  valueKnown?: boolean;
 }
 
 export interface LiveSuperChatEvent extends LiveEventBase {
@@ -94,7 +116,7 @@ export type LiveConnectionState = 'idle' | 'connecting' | 'connected' | 'reconne
 export interface LiveRoomInfo {
   platform: LivePlatform;
   /** 用户填写的房间号（可能是短号） */
-  roomId: number;
+  roomId: number | string;
   /** 平台的真实房间号 */
   realRoomId?: number;
   title?: string;
@@ -121,9 +143,55 @@ export interface LiveUpdate {
 }
 
 /** 连一个直播间要的参数 */
-export interface LiveConnection {
-  platform: LivePlatform;
-  roomId: number;
-  /** 平台登录 Cookie；不填则匿名连接（B 站匿名时部分观众名字会打码） */
-  cookie: string;
+export type LiveConnection =
+  | { platform: 'bilibili'; roomId: number; cookie: string }
+  | { platform: 'douyin'; roomId: string; bridgeUrl: string; onInitialized?: (result: 'connected' | 'error') => void };
+
+/**
+ * 订阅证据（FEAT-018）：「这个房间真的在播」的实测观察。
+ *
+ * 连接回执、识别到房间、初始 connecting 都不算；只有采集服务对同一个订阅实例
+ * 报告该目标为 live 的那次状态观察才作数。换房、重连或重开采集都会换 providerId，
+ * 旧证据因此自然失效。
+ */
+export interface SubscriptionEvidence {
+  /** 订阅实例 id：换房、重连、重启都会换 */
+  providerId: string;
+  roomId: string;
+  /** 采集服务最近一次报告该目标为 live */
+  live: boolean;
+  /** 订阅使用的传输还活着 */
+  connected: boolean;
+  /** 最近一次同代状态观察 */
+  observedAt: number;
+  /** 观察代数：换房或重连后递增 */
+  generation: number;
+}
+
+export interface SubscriptionEvidenceSource {
+  readonly roomId: string;
+  evidence(): SubscriptionEvidence | null;
+}
+
+const evidenceSources = new Set<SubscriptionEvidenceSource>();
+
+/** 注册一个订阅证据来源；返回注销函数。 */
+export function registerSubscriptionEvidenceSource(source: SubscriptionEvidenceSource): () => void {
+  evidenceSources.add(source);
+  return () => { evidenceSources.delete(source); };
+}
+
+/** 某个房间当前的订阅证据；没有来源时为 null（不是"未就绪"的证据本身）。 */
+export function currentSubscriptionEvidence(roomId: string): SubscriptionEvidence | null {
+  let latest: SubscriptionEvidence | null = null;
+  let matches = 0;
+  for (const source of evidenceSources) {
+    if (source.roomId !== roomId) continue;
+    matches++;
+    if (matches > 1) return null;
+    const evidence = source.evidence();
+    if (!evidence) continue;
+    if (!latest || evidence.observedAt >= latest.observedAt) latest = evidence;
+  }
+  return latest;
 }

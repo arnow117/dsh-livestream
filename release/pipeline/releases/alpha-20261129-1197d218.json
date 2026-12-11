@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "releaseId": "alpha-20261129-1197d218",
+  "channel": "alpha",
+  "candidateId": "dsh-livestream-workbench",
+  "contract": "workbench-1",
+  "pluginVersion": "0.0.1",
+  "sourceCommit": "1197d2187a18ea84f08eda3781343d510f3449cd",
+  "sourceRef": "refs/tags/alpha-20261129-r2",
+  "archiveSha256": "45da4eed009ff7d3464a3049e3c4f405db07adc80edb431219a3e99c36545eea",
+  "installIdentity": "a5ec704770d8f86a6b0c09f1877a54d5adfa045236a71f2630fa6c0da7b27e60",
+  "previousStableIdentity": null,
+  "builtAt": "2026-11-29T23:20:00+08:00",
+  "notes": "公开 Alpha 第二轮准备（取代同日未发布的本地第一轮：第一轮公开历史与归档内嵌了登记固定入口的真实分享链接，发布前发现后已重写公开历史并重建归档，旧 tag 从未推送并已在本地删除）。本构建公开默认无任何报名/登记真实目标：登记固定回复在公开构建不可用（内嵌策略无入口，helper 按 fail-closed 拒绝加载，不广播登记摘要，不发送空文案或示例链接），设置页明确显示不可用；固定入口仅存在于维护者内部部署。源码为公开快照：内部集成候选的公开导入，已剔除仅限内部使用、不随插件再分发的角色包、内部工作上下文与工作站现场记录；dafeiyu 角色包按 CC BY-NC-SA 4.0 单独许可随包保留。归档成员 4941 件，全部来自本仓库构建或允许再分发的官方组件（见 ARCHIVE.md 与 assets.json）。重建口径：同 cwd 同 out 绝对路径逐字节复现 lib（esbuild 哈希盐含输出绝对路径）；两次重建安装身份一致（a5ec7047…），归档字节因成员时间戳而不同——渠道完整性与晋级以本归档文件两级哈希为准。",
+  "evidence": {
+    "releaseNotes": "release/pipeline/RELEASE-NOTES-alpha-20261129-1197d218.md",
+    "archiveManifest": "归档内 contents-manifest.json（逐件摘要）",
+    "components": "归档内 assets.json（外置依赖 URL/摘要）"
+  },
+  "promotion": {
+    "requiresSameBytes": true,
+    "gates": [
+      {
+        "id": "byte-identity",
+        "description": "归档与安装身份逐项核对（promote.mjs 自动执行）",
+        "status": "passed",
+        "evidence": "release/pipeline/releases/alpha-20261129-1197d218.json"
+      },
+      {
+        "id": "acceptance-evidence",
+        "description": "冷装验收（verify-package + 冷试根安装回执 + 冷沙箱冒烟 + 公开快照回归差分为零 + 公开默认无报名入口核查 + 私有值命中数核查为 0）",
+        "status": "passed",
+        "evidence": "release/pipeline/RELEASE-NOTES-alpha-20261129-1197d218.md"
+      },
+      {
+        "id": "feedback-window",
+        "description": "Alpha 反馈收口并稳定（GitHub Issues，模板见 FEEDBACK.md）",
+        "status": "pending",
+        "evidence": null
+      },
+      {
+        "id": "field-evidence",
+        "description": "真实观众侧公屏可见性、实际房间互动旅程与合成收据",
+        "status": "pending",
+        "evidence": null
+      }
+    ]
+  }
+}

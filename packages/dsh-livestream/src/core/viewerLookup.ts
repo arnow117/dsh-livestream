@@ -9,12 +9,13 @@
  * 被平台打码的名字（匿名连接时的「小***」）找不到 UID；控制台模拟的观众没有真账号。
  */
 
-import type { LiveEvent, LiveUser } from './live';
+import { eventOrigin, type LiveEvent, type LiveUser } from './live';
 import { cleanName } from './safety';
 
 export type ViewerLookup =
   | { kind: 'found'; uid: string; user: LiveUser; how: 'uid' | 'name' | 'partial' | 'unseen-uid' }
   | { kind: 'simulated'; name: string }
+  | { kind: 'example'; name: string }
   | { kind: 'ambiguous'; candidates: Array<{ uid: string; name: string }> }
   | { kind: 'masked'; name: string }
   | { kind: 'missing'; suggestions: Array<{ uid: string; name: string }> };
@@ -44,29 +45,39 @@ function likeness(a: string, b: string): number {
 export function lookupViewer(who: string, events: readonly LiveEvent[], options: LookupOptions): ViewerLookup {
   const target = who.trim().replace(/^@/, '').trim();
   // 每位观众留最近的一次（同一个人改过名，以最新的为准）
-  const viewers = new Map<string, LiveUser>();
-  for (const e of [...events].reverse()) {
-    const key = usable(e.user) ? e.user.id : `masked:${e.user.name}`;
-    if (!viewers.has(key)) viewers.set(key, e.user);
+  const viewers = new Map<string, { user: LiveUser; event: LiveEvent }>();
+  for (const event of [...events].reverse()) {
+    const user = event.user;
+    const key = JSON.stringify([eventOrigin(event), usable(user) ? user.id : `masked:${user.name}`]);
+    if (!viewers.has(key)) viewers.set(key, { user, event });
   }
   const all = [...viewers.values()];
-  const listed = (users: LiveUser[]) => users.filter(usable).slice(0, MAX_LISTED).map((u) => ({ uid: u.id, name: cleanName(u.name) }));
-  const result = (user: LiveUser, how: 'uid' | 'name' | 'partial'): ViewerLookup => {
-    if (user.id.startsWith(options.simulatedPrefix)) return { kind: 'simulated', name: user.name };
+  const listed = (items: typeof all) => items.filter(({ user }) => usable(user)).slice(0, MAX_LISTED)
+    .map(({ user, event }) => ({
+      uid: eventOrigin(event) === 'platform' && all.some((other) => eventOrigin(other.event) === 'example' && other.event.example?.viewerId === user.id) ? `platform:${user.id}` : user.id,
+      name: `${cleanName(user.name)}${eventOrigin(event) === 'example' ? '（示例）' : ''}`,
+    }));
+  const result = ({ user, event }: typeof all[number], how: 'uid' | 'name' | 'partial'): ViewerLookup => {
+    if (eventOrigin(event) === 'example') return { kind: 'example', name: user.name };
+    if (eventOrigin(event) === 'simulated' || user.id.startsWith(options.simulatedPrefix)) return { kind: 'simulated', name: user.name };
     if (!usable(user)) return { kind: 'masked', name: user.name };
     return { kind: 'found', uid: user.id, user, how };
   };
   if (!target) return { kind: 'missing', suggestions: listed(all) };
 
-  const byUid = all.find((u) => u.id === target);
-  if (byUid) return result(byUid, 'uid');
+  const platformUid = /^platform:(\d{1,20})$/.exec(target)?.[1];
+  const byUid = platformUid
+    ? all.filter(({ user, event }) => eventOrigin(event) === 'platform' && user.id === platformUid)
+    : all.filter(({ user, event }) => user.id === target || (eventOrigin(event) === 'example' && event.example?.viewerId === target));
+  if (byUid.length === 1) return result(byUid[0], 'uid');
+  if (byUid.length > 1) return { kind: 'ambiguous', candidates: listed(byUid) };
 
-  const exact = all.filter((u) => u.name === target || cleanName(u.name) === target);
+  const exact = all.filter(({ user }) => user.name === target || cleanName(user.name) === target);
   if (exact.length === 1) return result(exact[0], 'name');
   if (exact.length > 1) return { kind: 'ambiguous', candidates: listed(exact) };
 
-  const partial = all.filter((u) => {
-    const name = cleanName(u.name);
+  const partial = all.filter(({ user }) => {
+    const name = cleanName(user.name);
     return name.includes(target) || (target.length >= 2 && target.includes(name) && name.length >= 2);
   });
   if (partial.length === 1) return result(partial[0], 'partial');
@@ -76,7 +87,7 @@ export function lookupViewer(who: string, events: readonly LiveEvent[], options:
   if (/^\d{1,20}$/.test(target)) return { kind: 'found', uid: target, user: { id: target, name: target }, how: 'unseen-uid' };
 
   const ranked = all
-    .map((u) => ({ u, score: likeness(cleanName(u.name), target) }))
+    .map((u) => ({ u, score: likeness(cleanName(u.user.name), target) }))
     .filter((r) => r.score >= 0.34)
     .sort((a, b) => b.score - a.score)
     .map((r) => r.u);
@@ -87,6 +98,8 @@ export function lookupViewer(who: string, events: readonly LiveEvent[], options:
 export function lookupProblem(who: string, lookup: Exclude<ViewerLookup, { kind: 'found' }>): string {
   const list = (items: Array<{ uid: string; name: string }>) => items.map((c) => `${c.name}（UID ${c.uid}）`).join('、');
   switch (lookup.kind) {
+    case 'example':
+      return `${lookup.name} 是本地示例观众，没有真实平台账号或发送资格。`;
     case 'simulated':
       return `${lookup.name} 是主人在控制台里模拟的观众（彩排用），没有真的 B 站账号。`;
     case 'masked':

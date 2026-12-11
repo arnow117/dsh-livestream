@@ -1,6 +1,6 @@
 /**
  * dsh-livestream 网页端：侧栏「直播」入口 → 主人控制台（console.tsx）。
- * 用到的都是 DSH 网页端的公开服务（sessions / uiWorkspace / remote.agentPresets / remote.credentials / layout），照 dsh-game 的用法。
+ * 用到的都是 DSH 网页端的公开服务（sessions / uiWorkspace / remote.credentials / layout）。
  */
 
 import React from 'react';
@@ -8,7 +8,7 @@ import { Console, CONSOLE_CSS, bindConsole, bindCredentials, type ConsoleService
 
 export const PANEL_ID = 'dsh-livestream';
 
-export const inject = ['slots', 'layout', 'workspaces', 'uiWorkspace', 'sessions', 'remote', 'remote.agentPresets'];
+export const inject = ['slots', 'layout', 'workspaces', 'uiWorkspace', 'sessions', 'remote'];
 
 interface ClientContext extends ConsoleServices {
   slots: { inject(name: string, callback: () => unknown): unknown; register(spec: any, component: any): () => void };

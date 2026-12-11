@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "id": "paper-star",
+  "name": "纸星",
+  "names": ["纸星"],
+  "renderer": "image",
+  "license": "MIT (see LICENSE)",
+  "image": {
+    "size": [400, 600],
+    "idle": "star.svg"
+  }
+}
