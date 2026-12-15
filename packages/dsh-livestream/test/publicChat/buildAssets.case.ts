@@ -22,7 +22,10 @@ describe('packaged public-chat build inputs', () => {
         });
         fs.copyFileSync(resolve('build.mjs'), join(root, 'build.mjs'));
         fs.copyFileSync(resolve('build-output.mjs'), join(root, 'build-output.mjs'));
+        fs.copyFileSync(resolve('build-host-imports.mjs'), join(root, 'build-host-imports.mjs'));
         fs.copyFileSync(resolve('build-sourcemap.mjs'), join(root, 'build-sourcemap.mjs'));
+        fs.mkdirSync(join(root, 'release/workbench'), { recursive: true });
+        fs.copyFileSync(resolve('release/workbench/registration-variant.mjs'), join(root, 'release/workbench/registration-variant.mjs'));
         fs.cpSync(resolve('src/store-host'), join(root, 'src/store-host'), { recursive: true });
         const native = join(root, 'output/nativeCli');
         fs.mkdirSync(join(root, 'output'));
