@@ -19,6 +19,7 @@ test('owner sends once and reconciles the original unknown through the built sen
   try {
     await app.open('/');
     await screen.getByRole('button', '设置').tap();
+    await screen.getByRole('button', '平台与公屏', { exact: true }).tap();
     await expect(screen.getByRole('heading', '公屏文字')).toBeVisible();
     const counts = async () => browser.evaluate(async () => (await fetch('/fixture-counts')).json());
     const initial = await counts();
@@ -36,7 +37,7 @@ test('owner sends once and reconciles the original unknown through the built sen
     await screen.getByRole('button', '核查资格').tap();
     await expect(screen.getByText(/资格：已核查/)).toBeVisible();
     expect((await counts()).chatCount).toBe(initial.chatCount);
-    await screen.getByRole('button', '明确授权').tap();
+    await screen.getByRole('button', '明确授权（普通回复）').tap();
     await expect(screen.getByText(/授权：已授权/)).toBeVisible();
     expect((await counts()).chatCount).toBe(initial.chatCount);
     await screen.getByRole('button', '发送这条文字').tap();
@@ -58,7 +59,7 @@ test('owner sends once and reconciles the original unknown through the built sen
     expect((await counts()).chatCount).toBe(initial.chatCount + 1);
     await screen.getByRole('button', '核查资格').tap();
     await expect(screen.getByText(/资格：已核查/)).toBeVisible();
-    await screen.getByRole('button', '明确授权').tap();
+    await screen.getByRole('button', '明确授权（普通回复）').tap();
     await expect(screen.getByText(/授权：已授权/)).toBeVisible();
     await screen.getByLabel('手动文字草稿').fill('fixture message');
     await screen.getByRole('button', '发送这条文字').tap();
@@ -152,7 +153,7 @@ test('owner sends once and reconciles the original unknown through the built sen
     expect(afterMaintain.grant).toBeNull();
     await screen.getByRole('button', '核查资格').tap();
     await expect(screen.getByText(/资格：已核查/)).toBeVisible();
-    await screen.getByRole('button', '明确授权').tap();
+    await screen.getByRole('button', '明确授权（普通回复）').tap();
     await expect(screen.getByText(/授权：已授权/)).toBeVisible();
     await screen.getByLabel('手动文字草稿').fill('新的普通文字');
     await screen.getByRole('button', '发送这条文字').tap();
