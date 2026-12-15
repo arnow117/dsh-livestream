@@ -1,0 +1,119 @@
+# 普通业务 PR 关键回归工作流。
+#
+# 与 release-alpha.yml 的边界：
+#   - release-alpha.yml 负责发布台账与公开源码的发布构建守卫；本工作流不
+#     构建、不打包、不上传任何工件，也不写回仓库、不发布 Release。
+#   - 本工作流只在普通 PR 上执行只读检查：源码类型检查 + 四组既有定向回归。
+#   - 运行令牌权限显式限制为 contents: read；checkout 不保留凭据；环境中
+#     不提供任何私有 secrets，不访问线上房间、不发送公屏消息。
+#   - 依赖与测试夹具全部来自公开来源（锁文件 + 仓库内已提交的夹具）。
+name: pr-regression
+
+on:
+  pull_request:
+    paths:
+      - 'packages/dsh-livestream/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/pr-regression.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-regression-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: 关键回归（类型检查 + 四组定向测试）
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      LC_ALL: en_US.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.0
+
+      - name: 记录运行前提（事件 / 被测版本 / 只读范围）
+        run: |
+          echo "事件：${{ github.event_name }}"
+          echo "PR：#${{ github.event.pull_request.number }}"
+          echo "基础分支：${{ github.base_ref }}"
+          echo "PR head SHA：${{ github.event.pull_request.head.sha }}"
+          echo "被测 merge SHA：${{ github.sha }}"
+          echo "令牌权限：contents: read（checkout 未保留凭据）"
+
+      - name: 安装依赖（公开来源，冻结锁文件）
+        id: install
+        run: pnpm install --frozen-lockfile
+
+      # macOS 的 /var 是指向 /private/var 的符号链接，安装器自身的 realpath
+      # 守卫会拒绝这类路径；这里显式准备一个物理临时目录给各组测试使用。
+      - name: 准备物理临时目录
+        if: ${{ steps.install.outcome == 'success' }}
+        run: |
+          TMP="$(mktemp -d /private/tmp/dsh-pr-regression.XXXXXXXX)"
+          echo "TMPDIR=$TMP" >> "$GITHUB_ENV"
+          echo "临时目录：$TMP"
+
+      # 依赖安装成功后，任一检查失败都不阻断其余检查的执行与结论上报；
+      # 失败状态本身按退出码保留，任一命令失败都会让本工作流失败。
+      - name: 类型检查
+        id: typecheck
+        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        working-directory: packages/dsh-livestream
+        run: pnpm run check
+
+      - name: 问路分流
+        id: guidance
+        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        working-directory: packages/dsh-livestream
+        run: pnpm exec vitest run --maxWorkers=1 test/guidanceIntent.test.ts test/live-guidance-channel.test.ts
+
+      - name: 商品报价
+        id: product
+        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        working-directory: packages/dsh-livestream
+        run: pnpm exec vitest run --maxWorkers=1 test/liveProductQuestion.test.ts test/currentProductResolution.test.ts
+
+      - name: 撤权后停止播报
+        id: revoke
+        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        working-directory: packages/dsh-livestream
+        run: pnpm exec vitest run --maxWorkers=1 test/showLateSpeech.test.ts
+
+      - name: 下播恢复
+        id: recovery
+        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        working-directory: packages/dsh-livestream
+        run: pnpm exec vitest run --maxWorkers=1 test/workbench.test.ts test/broadcastRecoveryConsole.test.tsx test/storeRecoveryStage.test.ts
+
+      - name: 汇总五项结论
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '### 普通业务 PR 关键回归'
+            echo
+            echo '| 检查项 | 结论 |'
+            echo '| --- | --- |'
+            echo "| 类型检查 | ${{ steps.typecheck.outcome }} |"
+            echo "| 问路分流 | ${{ steps.guidance.outcome }} |"
+            echo "| 商品报价 | ${{ steps.product.outcome }} |"
+            echo "| 撤权后停止播报 | ${{ steps.revoke.outcome }} |"
+            echo "| 下播恢复 | ${{ steps.recovery.outcome }} |"
+            echo
+            echo "- 事件：\`${{ github.event_name }}\`"
+            echo "- PR：#${{ github.event.pull_request.number }}（基础分支 \`${{ github.base_ref }}\`）"
+            echo "- 被测 merge SHA：\`${{ github.sha }}\`"
+            echo "- PR head SHA：\`${{ github.event.pull_request.head.sha }}\`"
+            echo "- 令牌权限：\`contents: read\`；未提供私有 secrets"
+          } >> "$GITHUB_STEP_SUMMARY"
