@@ -7,6 +7,8 @@
 #   - 运行令牌权限显式限制为 contents: read；checkout 不保留凭据；环境中
 #     不提供任何私有 secrets，不访问线上房间、不发送公屏消息。
 #   - 依赖与测试夹具全部来自公开来源（锁文件 + 仓库内已提交的夹具）。
+#   - 托管运行前提：物理临时目录（macOS 的 /var 是符号链接）、ffprobe
+#     （媒体工具从公开 Homebrew 源安装）。
 name: pr-regression
 
 on:
@@ -65,6 +67,21 @@ jobs:
           echo "TMPDIR=$TMP" >> "$GITHUB_ENV"
           echo "临时目录：$TMP"
 
+      # 托管镜像不含 ffmpeg/ffprobe，而下播恢复组要按真实媒体格式与时长
+      # 校验一次参考录音上传。这里从公开的 Homebrew 源装入预编译包，不使用
+      # 任何私有凭据；该步骤失败时只影响依赖媒体工具的那一组，其余检查仍
+      # 各自执行并给出结论。
+      - name: 安装公开媒体工具（ffprobe）
+        id: media
+        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_ANALYTICS: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          brew install ffmpeg
+          ffprobe -version
+
       # 依赖安装成功后，任一检查失败都不阻断其余检查的执行与结论上报；
       # 失败状态本身按退出码保留，任一命令失败都会让本工作流失败。
       - name: 类型检查
@@ -93,7 +110,7 @@ jobs:
 
       - name: 下播恢复
         id: recovery
-        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install.outcome == 'success' && steps.media.outcome == 'success' && !cancelled() }}
         working-directory: packages/dsh-livestream
         run: pnpm exec vitest run --maxWorkers=1 test/workbench.test.ts test/broadcastRecoveryConsole.test.tsx test/storeRecoveryStage.test.ts
 
@@ -111,6 +128,7 @@ jobs:
             echo "| 撤权后停止播报 | ${{ steps.revoke.outcome }} |"
             echo "| 下播恢复 | ${{ steps.recovery.outcome }} |"
             echo
+            echo "- 依赖安装：${{ steps.install.outcome }}；媒体工具（ffprobe）：${{ steps.media.outcome }}"
             echo "- 事件：\`${{ github.event_name }}\`"
             echo "- PR：#${{ github.event.pull_request.number }}（基础分支 \`${{ github.base_ref }}\`）"
             echo "- 被测 merge SHA：\`${{ github.sha }}\`"
