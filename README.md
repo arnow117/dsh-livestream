@@ -197,6 +197,5 @@ Harness 主人在「直播」→「设置」→「公屏文字」保存开关和
 
 ## 维护文档
 
-- [维护开发指引](docs/development.md)
 - [架构与组件职责](docs/architecture.md)
 - [开发与验证指引](docs/development.md)
