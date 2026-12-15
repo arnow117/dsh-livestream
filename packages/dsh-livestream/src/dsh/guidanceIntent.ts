@@ -1,3 +1,6 @@
+// CI verification probe (REQ-030 / FEAT-027-T002): comment only, no runtime
+// behavior change. Its sole purpose is to prove that an ordinary
+// business-source PR triggers the pull_request regression workflow.
 import { hasWeatherIntent, type TrustedQueryInput } from './queryTurns';
 import { requestsJoke } from './mixedGuidanceReply';
 
