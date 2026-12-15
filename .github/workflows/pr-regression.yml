@@ -8,7 +8,7 @@
 #     不提供任何私有 secrets，不访问线上房间、不发送公屏消息。
 #   - 依赖与测试夹具全部来自公开来源（锁文件 + 仓库内已提交的夹具）。
 #   - 托管运行前提：物理临时目录（macOS 的 /var 是符号链接）、ffprobe
-#     （媒体工具从公开 Homebrew 源安装）。
+#     （媒体工具从公开发行包安装并校验 SHA-256）。
 name: pr-regression
 
 on:
@@ -30,7 +30,7 @@ concurrency:
 jobs:
   regression:
     name: 关键回归（类型检查 + 四组定向测试）
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     env:
       LC_ALL: en_US.UTF-8
@@ -67,20 +67,20 @@ jobs:
           echo "TMPDIR=$TMP" >> "$GITHUB_ENV"
           echo "临时目录：$TMP"
 
-      # 托管镜像不含 ffmpeg/ffprobe，而下播恢复组要按真实媒体格式与时长
-      # 校验一次参考录音上传。这里从公开的 Homebrew 源装入预编译包，不使用
-      # 任何私有凭据；该步骤失败时只影响依赖媒体工具的那一组，其余检查仍
-      # 各自执行并给出结论。
+      # 下播恢复组按真实媒体格式与时长校验参考录音上传。macOS Intel
+      # 镜像使用固定版本的公开 ffprobe 二进制并校验摘要；失败时其他检查
+      # 仍各自执行并给出结论。
       - name: 安装公开媒体工具（ffprobe）
         id: media
         if: ${{ steps.install.outcome == 'success' && !cancelled() }}
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_ANALYTICS: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
-          brew install ffmpeg
-          ffprobe -version
+          curl -fsSL --retry 2 -o "$RUNNER_TEMP/ffprobe.gz" https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-darwin-x64.gz
+          echo "d4da574d6e2e197bd259b47d69cf262df9e312af24ad960444f6d806d3d4c186  $RUNNER_TEMP/ffprobe.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/dsh-media-bin"
+          gunzip -c "$RUNNER_TEMP/ffprobe.gz" > "$RUNNER_TEMP/dsh-media-bin/ffprobe"
+          chmod +x "$RUNNER_TEMP/dsh-media-bin/ffprobe"
+          "$RUNNER_TEMP/dsh-media-bin/ffprobe" -version
+          echo "$RUNNER_TEMP/dsh-media-bin" >> "$GITHUB_PATH"
 
       # 依赖安装成功后，任一检查失败都不阻断其余检查的执行与结论上报；
       # 失败状态本身按退出码保留，任一命令失败都会让本工作流失败。
