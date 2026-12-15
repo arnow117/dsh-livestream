@@ -49,7 +49,7 @@ jobs:
         run: |
           echo "事件：${{ github.event_name }}"
           echo "PR：#${{ github.event.pull_request.number }}"
-          echo "基础分支：${{ github.base_ref }}"
+          printf '基础分支：%s\n' "$GITHUB_BASE_REF"
           echo "PR head SHA：${{ github.event.pull_request.head.sha }}"
           echo "被测 merge SHA：${{ github.sha }}"
           echo "令牌权限：contents: read（checkout 未保留凭据）"
@@ -130,7 +130,7 @@ jobs:
             echo
             echo "- 依赖安装：${{ steps.install.outcome }}；媒体工具（ffprobe）：${{ steps.media.outcome }}"
             echo "- 事件：\`${{ github.event_name }}\`"
-            echo "- PR：#${{ github.event.pull_request.number }}（基础分支 \`${{ github.base_ref }}\`）"
+            printf -- '- PR：#%s（基础分支 `%s`）\n' '${{ github.event.pull_request.number }}' "$GITHUB_BASE_REF"
             echo "- 被测 merge SHA：\`${{ github.sha }}\`"
             echo "- PR head SHA：\`${{ github.event.pull_request.head.sha }}\`"
             echo "- 令牌权限：\`contents: read\`；未提供私有 secrets"
